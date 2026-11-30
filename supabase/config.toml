@@ -1,0 +1,5 @@
+[functions.drive-oauth]
+verify_jwt = false
+
+[functions.get-drive-token]
+verify_jwt = false
