@@ -1,9 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  Check,
   CheckCircle2,
-  Copy,
   FolderOpen,
   HardDrive,
   Plus,
@@ -47,14 +45,12 @@ export default function ConsolePage({
   // Modals replacing browser prompt/confirm
   const [showAddDriveModal, setShowAddDriveModal] = useState(false);
   const [newDriveLabel, setNewDriveLabel] = useState('');
-  const [copiedUri, setCopiedUri] = useState(false);
   const [confirmRemoveAcc, setConfirmRemoveAcc] = useState<DriveAccount | null>(null);
   const [localTrackCount, setLocalTrackCount] = useState(0);
 
   const localFolderInputRef = useRef<HTMLInputElement | null>(null);
   const isAdmin = !ADMIN_UID || !userId || userId === ADMIN_UID;
   const cloudReady = Boolean(isSupabaseConfigured && supabase && userId);
-  const expectedRedirectUri = `${window.location.origin}${import.meta.env.BASE_URL || '/'}`;
 
   async function loadAccounts() {
     if (!supabase || !userId) return;
@@ -530,28 +526,6 @@ export default function ConsolePage({
               autoFocus
               className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 focus:outline-none focus:border-emerald-500"
             />
-            <div className="rounded-lg bg-zinc-950 border border-zinc-800/80 p-3 space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-zinc-400">
-                  Authorized Redirect URI (Google Cloud Console)
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(expectedRedirectUri);
-                    setCopiedUri(true);
-                    setTimeout(() => setCopiedUri(false), 2000);
-                  }}
-                  className="flex items-center gap-1 text-[11px] text-emerald-400 hover:underline cursor-pointer"
-                >
-                  {copiedUri ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                  {copiedUri ? 'Copied' : 'Copy'}
-                </button>
-              </div>
-              <p className="text-[11px] font-mono text-zinc-200 break-all select-all">
-                {expectedRedirectUri}
-              </p>
-            </div>
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
