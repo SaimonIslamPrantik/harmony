@@ -1,7 +1,7 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { Component, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import { Music } from 'lucide-react';
-import { isSupabaseConfigured, supabase } from './lib/supabase';
+import { isSupabaseConfigured, supabase, supabaseInitError } from './lib/supabase';
 import PlayerPage from './pages/PlayerPage';
 import ConsolePage from './pages/ConsolePage';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -24,11 +24,46 @@ function hasPendingDriveOAuth(): boolean {
   return Boolean(params.get('code')) && params.get('state') === 'harmony-drive-oauth';
 }
 
-export default function App() {
+interface ErrorBoundaryState {
+  error: Error | null;
+}
+
+class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { error };
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-zinc-950 text-zinc-100 p-6">
+          <div className="max-w-md w-full rounded-xl bg-zinc-900 border border-zinc-800 p-6 space-y-4">
+            <h1 className="text-lg font-semibold text-red-400">Harmony encountered an error</h1>
+            <p className="text-xs font-mono text-zinc-300 bg-zinc-950 border border-zinc-800 rounded-lg p-3 break-words">
+              {this.state.error.message}
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 rounded-lg bg-emerald-500 text-zinc-950 text-xs font-semibold hover:bg-emerald-400 cursor-pointer"
+            >
+              Reload App
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function HarmonyApp() {
   const [session, setSession] = useState<Session | null | undefined>(
     isSupabaseConfigured ? undefined : null
   );
-  const [localOnlyMode, setLocalOnlyMode] = useState(!isSupabaseConfigured);
+  const [localOnlyMode, setLocalOnlyMode] = useState(!isSupabaseConfigured && !supabaseInitError);
   const [pathname, setPathname] = useState(() =>
     hasPendingDriveOAuth() ? toAppPath('/console') : window.location.pathname
   );
@@ -36,7 +71,7 @@ export default function App() {
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [authError, setAuthError] = useState('');
+  const [authError, setAuthError] = useState(supabaseInitError || '');
   const [signingIn, setSigningIn] = useState(false);
 
   useEffect(() => {
@@ -47,7 +82,16 @@ export default function App() {
 
   useEffect(() => {
     if (!isSupabaseConfigured || !supabase) return;
-    supabase.auth.getSession().then(({ data }) => setSession(data.session));
+    supabase.auth
+      .getSession()
+      .then(({ data, error }) => {
+        if (error) setAuthError(error.message);
+        setSession(data.session ?? null);
+      })
+      .catch((err) => {
+        setAuthError(err instanceof Error ? err.message : 'Failed to connect to Supabase');
+        setSession(null);
+      });
     const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => setSession(s));
     return () => sub.subscription.unsubscribe();
   }, []);
@@ -73,7 +117,7 @@ export default function App() {
     }
   }
 
-  if (session === undefined && !localOnlyMode) {
+  if (session === undefined && !localOnlyMode && !supabaseInitError) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-zinc-950 text-zinc-400 text-sm">
         Loading Harmony...
@@ -81,7 +125,7 @@ export default function App() {
     );
   }
 
-  if (isSupabaseConfigured && !session && !localOnlyMode) {
+  if ((isSupabaseConfigured || supabaseInitError) && !session && !localOnlyMode) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-zinc-950 p-4">
         <OfflineIndicator />
@@ -98,34 +142,38 @@ export default function App() {
           </div>
 
           {authError && (
-            <p className="text-xs text-red-400 bg-red-950/40 border border-red-900/70 rounded-lg px-3 py-2 text-center">
+            <p className="text-xs text-red-400 bg-red-950/40 border border-red-900/70 rounded-lg px-3 py-2 text-center break-words">
               {authError}
             </p>
           )}
 
-          <input
-            type="email"
-            required
-            placeholder="Email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-500"
-          />
-          <input
-            type="password"
-            required
-            placeholder="Password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-500"
-          />
-          <button
-            type="submit"
-            disabled={signingIn}
-            className="w-full py-2.5 rounded-lg bg-emerald-500 text-zinc-950 font-semibold text-sm hover:bg-emerald-400 disabled:opacity-50 transition-colors cursor-pointer"
-          >
-            {signingIn ? 'Signing in...' : 'Sign In'}
-          </button>
+          {isSupabaseConfigured && (
+            <>
+              <input
+                type="email"
+                required
+                placeholder="Email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-500"
+              />
+              <input
+                type="password"
+                required
+                placeholder="Password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-500"
+              />
+              <button
+                type="submit"
+                disabled={signingIn}
+                className="w-full py-2.5 rounded-lg bg-emerald-500 text-zinc-950 font-semibold text-sm hover:bg-emerald-400 disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                {signingIn ? 'Signing in...' : 'Sign In'}
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -160,5 +208,13 @@ export default function App() {
         />
       )}
     </>
+  );
+}
+
+export default function App() {
+  return (
+    <AppErrorBoundary>
+      <HarmonyApp />
+    </AppErrorBoundary>
   );
 }

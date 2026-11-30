@@ -40,12 +40,23 @@ jobs:
 
       - name: Build production bundle
         env:
-          VITE_BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          REPO_OWNER: ${{ github.repository_owner }}
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
           VITE_GOOGLE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_CLIENT_ID }}
           VITE_ADMIN_UID: ${{ secrets.VITE_ADMIN_UID }}
-        run: npm run build
+        run: |
+          if [ -n "$PAGES_BASE_PATH" ]; then
+            export VITE_BASE_PATH="$PAGES_BASE_PATH"
+          elif [ "$REPO_NAME" = "${REPO_OWNER}.github.io" ]; then
+            export VITE_BASE_PATH="/"
+          else
+            export VITE_BASE_PATH="/${REPO_NAME}/"
+          fi
+          echo "Building Harmony with VITE_BASE_PATH=$VITE_BASE_PATH"
+          npm run build
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

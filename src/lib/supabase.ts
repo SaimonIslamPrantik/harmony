@@ -1,20 +1,43 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
-export const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL as string | undefined;
-export const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
-export const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined;
-export const ADMIN_UID = import.meta.env.VITE_ADMIN_UID as string | undefined;
+function cleanEnv(val: unknown): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim().replace(/^['"]+|['"]+$/g, '');
+  return trimmed || undefined;
+}
 
-export const isSupabaseConfigured = Boolean(
-  SUPABASE_URL &&
-    SUPABASE_ANON_KEY &&
-    !SUPABASE_URL.includes('your-project') &&
-    !SUPABASE_ANON_KEY.includes('your-supabase')
-);
+export const SUPABASE_URL = cleanEnv(import.meta.env.VITE_SUPABASE_URL);
+export const SUPABASE_ANON_KEY = cleanEnv(import.meta.env.VITE_SUPABASE_ANON_KEY);
+export const GOOGLE_CLIENT_ID = cleanEnv(import.meta.env.VITE_GOOGLE_CLIENT_ID);
+export const ADMIN_UID = cleanEnv(import.meta.env.VITE_ADMIN_UID);
 
-export const supabase: SupabaseClient | null = isSupabaseConfigured
-  ? createClient(SUPABASE_URL!, SUPABASE_ANON_KEY!)
-  : null;
+const hasPlaceholders =
+  !SUPABASE_URL ||
+  !SUPABASE_ANON_KEY ||
+  SUPABASE_URL.includes('your-project') ||
+  SUPABASE_ANON_KEY.includes('your-supabase');
+
+let client: SupabaseClient | null = null;
+let initError: string | null = null;
+
+if (!hasPlaceholders && SUPABASE_URL && SUPABASE_ANON_KEY) {
+  try {
+    const parsed = new URL(SUPABASE_URL);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('VITE_SUPABASE_URL must start with https://');
+    }
+    client = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  } catch (err) {
+    initError =
+      err instanceof Error
+        ? `Invalid Supabase configuration: ${err.message}`
+        : 'Invalid Supabase configuration.';
+  }
+}
+
+export const supabase = client;
+export const supabaseInitError = initError;
+export const isSupabaseConfigured = Boolean(client);
 
 export async function fetchDriveTokens(
   driveAccountId: string | null = null

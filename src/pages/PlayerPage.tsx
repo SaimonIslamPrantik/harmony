@@ -25,19 +25,34 @@ import { AlbumArt } from '../components/AlbumArt';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import type { DevicePresence, PlaybackState, Track } from '../types';
 
+function generateDeviceId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `dev-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 function getDeviceInfo(): { id: string; name: string } {
-  let id = localStorage.getItem('harmony_device_id');
-  if (!id) {
-    id = crypto.randomUUID();
-    localStorage.setItem('harmony_device_id', id);
-  }
-  let name = localStorage.getItem('harmony_device_name');
-  if (!name) {
+  try {
+    let id = localStorage.getItem('harmony_device_id');
+    if (!id) {
+      id = generateDeviceId();
+      localStorage.setItem('harmony_device_id', id);
+    }
+    let name = localStorage.getItem('harmony_device_name');
+    if (!name) {
+      const isMobile = /Android|iPhone|iPad/i.test(navigator.userAgent);
+      name = isMobile ? 'Mobile Browser' : 'Desktop Browser';
+      localStorage.setItem('harmony_device_name', name);
+    }
+    return { id, name };
+  } catch {
     const isMobile = /Android|iPhone|iPad/i.test(navigator.userAgent);
-    name = isMobile ? 'Mobile Browser' : 'Desktop Browser';
-    localStorage.setItem('harmony_device_name', name);
+    return {
+      id: generateDeviceId(),
+      name: isMobile ? 'Mobile Browser' : 'Desktop Browser',
+    };
   }
-  return { id, name };
 }
 
 interface PlayerPageProps {
@@ -393,7 +408,6 @@ export default function PlayerPage({
       };
     }
 
-    // Local cross-tab BroadcastChannel fallback for multi-device testing without Supabase
     const selfPresence: DevicePresence = {
       device_id: myDevice.id,
       device_name: myDevice.name,
@@ -401,6 +415,10 @@ export default function PlayerPage({
     };
     const peers = new Map<string, DevicePresence>([[myDevice.id, selfPresence]]);
     setOnlineDevices(Array.from(peers.values()));
+
+    if (typeof BroadcastChannel === 'undefined') {
+      return;
+    }
 
     const bc = new BroadcastChannel('harmony-connect-local');
     localBroadcastRef.current = bc;
