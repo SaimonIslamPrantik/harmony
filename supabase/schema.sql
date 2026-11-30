@@ -63,14 +63,38 @@ alter table public.drive_accounts_secrets enable row level security; -- Intentio
 alter table public.tracks enable row level security;
 alter table public.playback_state enable row level security;
 
+drop policy if exists "Owner access drive_accounts" on public.drive_accounts;
 create policy "Owner access drive_accounts"
   on public.drive_accounts for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 
+drop policy if exists "Owner access tracks" on public.tracks;
 create policy "Owner access tracks"
   on public.tracks for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 
+drop policy if exists "Owner access playback_state" on public.playback_state;
 create policy "Owner access playback_state"
   on public.playback_state for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 
+-- Grant table privileges (RLS still restricts authenticated users to auth.uid() = user_id)
+grant usage on schema public to anon, authenticated, service_role;
+grant select, insert, update, delete on table public.drive_accounts to authenticated;
+grant select, insert, update, delete on table public.tracks to authenticated;
+grant select, insert, update, delete on table public.playback_state to authenticated;
+revoke all on table public.drive_accounts_secrets from anon, authenticated;
+grant all on table public.drive_accounts, public.drive_accounts_secrets, public.tracks, public.playback_state to service_role;
+
 -- Enable Realtime on playback_state
-alter publication supabase_realtime add table public.playback_state;
+do $$
+begin
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime'
+      and schemaname = 'public'
+      and tablename = 'playback_state'
+  ) then
+    alter publication supabase_realtime add table public.playback_state;
+  end if;
+end $$;
+
+-- Refresh PostgREST schema cache immediately
+notify pgrst, 'reload schema';
