@@ -1,0 +1,6 @@
+{
+  "name": "Harmony",
+  "description": "Personal multi-Google-Drive music streaming player and storage pool console with universal audio decoding and multi-device playback handoff.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

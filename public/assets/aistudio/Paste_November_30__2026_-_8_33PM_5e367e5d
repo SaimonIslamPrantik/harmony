@@ -1,0 +1,1911 @@
+Here is the complete, working codebase for **Harmony**—including the Supabase SQL schema, Edge Functions, Service Worker streaming proxy, universal audio engine (`<audio>` + `@ffmpeg/ffmpeg` WASM fallback), `/console` multi-Drive manager & folder merger, and Spotify-style multi-device player.
+
+---
+
+### Project Structure
+
+```text
+harmony/
+├── package.json
+├── vite.config.js
+├── index.html
+├── public/
+│   ├── manifest.json
+│   └── sw.js
+├── supabase/
+│   ├── schema.sql
+│   └── functions/
+│       ├── _shared/cors.ts
+│       ├── drive-oauth/index.ts
+│       └── get-drive-token/index.ts
+└── src/
+    ├── main.jsx
+    ├── App.jsx
+    ├── index.css
+    ├── lib/
+    │   ├── supabase.js
+    │   ├── driveSync.js
+    │   └── audioEngine.js
+    └── pages/
+        ├── PlayerPage.jsx
+        └── ConsolePage.jsx
+```
+
+---
+
+### 1. Supabase Database (`supabase/schema.sql`)
+
+Run this in your **Supabase Dashboard $\rightarrow$ SQL Editor**:
+
+```sql
+-- 1. Connected Google Drive accounts (metadata safe for owner UI)
+create table if not exists public.drive_accounts (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references auth.users(id) on delete cascade not null,
+  label text not null,
+  google_email text not null,
+  root_folder_id text default 'root',
+  storage_used_bytes bigint default 0,
+  storage_limit_bytes bigint default 16106127360,
+  created_at timestamptz default now(),
+  unique(user_id, google_email)
+);
+
+-- 2. Refresh tokens & cached access tokens (NO client RLS = Edge Functions only)
+create table if not exists public.drive_accounts_secrets (
+  drive_account_id uuid primary key references public.drive_accounts(id) on delete cascade,
+  refresh_token text not null,
+  cached_access_token text,
+  token_expires_at timestamptz
+);
+
+-- 3. Unified Track Index across ALL Google Drives (merged by collection folder name)
+create table if not exists public.tracks (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references auth.users(id) on delete cascade not null,
+  drive_account_id uuid references public.drive_accounts(id) on delete cascade not null,
+  drive_file_id text not null,
+  collection text not null,        -- e.g. 'ENGLISH', 'BANGLA', 'HINDI', etc.
+  subpath text default '',
+  file_name text not null,
+  mime_type text,
+  size_bytes bigint default 0,
+  md5_checksum text,
+  title text not null,
+  artist text default 'Unknown Artist',
+  album text default 'Unknown Album',
+  duration_sec real default 0,
+  cover_data_url text,
+  modified_time timestamptz,
+  created_at timestamptz default now(),
+  unique(drive_account_id, drive_file_id)
+);
+
+create index if not exists idx_tracks_user_collection on public.tracks(user_id, collection);
+create index if not exists idx_tracks_md5 on public.tracks(user_id, md5_checksum);
+
+-- 4. Multi-Device Playback State ("Play on X Device")
+create table if not exists public.playback_state (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  active_device_id text,
+  active_device_name text,
+  current_track_id uuid references public.tracks(id) on delete set null,
+  queue_track_ids jsonb default '[]'::jsonb,
+  position_ms integer default 0,
+  is_playing boolean default false,
+  volume real default 1.0,
+  updated_at timestamptz default now()
+);
+
+-- Enable Row Level Security
+alter table public.drive_accounts enable row level security;
+alter table public.drive_accounts_secrets enable row level security; -- Intentionally NO policies
+alter table public.tracks enable row level security;
+alter table public.playback_state enable row level security;
+
+create policy "Owner access drive_accounts"
+  on public.drive_accounts for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+create policy "Owner access tracks"
+  on public.tracks for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+create policy "Owner access playback_state"
+  on public.playback_state for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+-- Enable Realtime on playback_state
+alter publication supabase_realtime add table public.playback_state;
+```
+
+---
+
+### 2. Supabase Edge Functions
+
+#### `supabase/functions/_shared/cors.ts`
+```typescript
+export const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+```
+
+#### `supabase/functions/drive-oauth/index.ts`
+```typescript
+import { createClient } from 'jsr:@supabase/supabase-js@2';
+import { corsHeaders } from '../_shared/cors.ts';
+
+Deno.serve(async (req) => {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
+
+  try {
+    const authHeader = req.headers.get('Authorization');
+    if (!authHeader) return json({ error: 'Missing Authorization header' }, 401);
+
+    const supabaseUser = createClient(
+      Deno.env.get('SUPABASE_URL')!,
+      Deno.env.get('SUPABASE_ANON_KEY')!,
+      { global: { headers: { Authorization: authHeader } } }
+    );
+
+    const { data: { user }, error: userErr } = await supabaseUser.auth.getUser();
+    if (userErr || !user) return json({ error: 'Unauthorized' }, 401);
+
+    const { code, redirectUri, label } = await req.json();
+    if (!code || !redirectUri) return json({ error: 'Missing code or redirectUri' }, 400);
+
+    // Exchange OAuth code for refresh_token
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code,
+        client_id: Deno.env.get('GOOGLE_CLIENT_ID')!,
+        client_secret: Deno.env.get('GOOGLE_CLIENT_SECRET')!,
+        redirect_uri: redirectUri,
+        grant_type: 'authorization_code',
+      }),
+    });
+
+    const tokenData = await tokenRes.json();
+    if (!tokenRes.ok || !tokenData.access_token) {
+      return json({ error: tokenData.error_description || 'Google OAuth exchange failed' }, 400);
+    }
+
+    // Fetch Drive user email & quota
+    const aboutRes = await fetch(
+      'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress),storageQuota(limit,usage)',
+      { headers: { Authorization: `Bearer ${tokenData.access_token}` } }
+    );
+    const aboutData = await aboutRes.json();
+    const googleEmail = aboutData?.user?.emailAddress;
+    if (!googleEmail) return json({ error: 'Could not read Google Drive account email' }, 400);
+
+    const admin = createClient(
+      Deno.env.get('SUPABASE_URL')!,
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
+    );
+
+    // Upsert drive_accounts
+    const { data: accountRow, error: accErr } = await admin
+      .from('drive_accounts')
+      .upsert(
+        {
+          user_id: user.id,
+          label: label || googleEmail.split('@')[0],
+          google_email: googleEmail,
+          storage_used_bytes: Number(aboutData?.storageQuota?.usage || 0),
+          storage_limit_bytes: Number(aboutData?.storageQuota?.limit || 16106127360),
+        },
+        { onConflict: 'user_id,google_email' }
+      )
+      .select()
+      .single();
+
+    if (accErr) return json({ error: accErr.message }, 500);
+
+    const expiresAt = new Date(Date.now() + (tokenData.expires_in || 3600) * 1000).toISOString();
+
+    // Upsert refresh_token in locked secrets table
+    const secretPayload: Record<string, unknown> = {
+      drive_account_id: accountRow.id,
+      cached_access_token: tokenData.access_token,
+      token_expires_at: expiresAt,
+    };
+    if (tokenData.refresh_token) {
+      secretPayload.refresh_token = tokenData.refresh_token;
+    }
+
+    const { error: secErr } = await admin
+      .from('drive_accounts_secrets')
+      .upsert(secretPayload, { onConflict: 'drive_account_id' });
+
+    if (secErr) return json({ error: secErr.message }, 500);
+
+    return json({ account: accountRow }, 200);
+  } catch (err) {
+    return json({ error: String(err) }, 500);
+  }
+});
+
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  });
+}
+```
+
+#### `supabase/functions/get-drive-token/index.ts`
+```typescript
+import { createClient } from 'jsr:@supabase/supabase-js@2';
+import { corsHeaders } from '../_shared/cors.ts';
+
+Deno.serve(async (req) => {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
+
+  try {
+    const authHeader = req.headers.get('Authorization');
+    if (!authHeader) return json({ error: 'Missing Authorization header' }, 401);
+
+    const supabaseUser = createClient(
+      Deno.env.get('SUPABASE_URL')!,
+      Deno.env.get('SUPABASE_ANON_KEY')!,
+      { global: { headers: { Authorization: authHeader } } }
+    );
+
+    const { data: { user }, error: userErr } = await supabaseUser.auth.getUser();
+    if (userErr || !user) return json({ error: 'Unauthorized' }, 401);
+
+    const body = await req.json().catch(() => ({}));
+    const targetDriveId: string | undefined = body.driveAccountId;
+
+    const admin = createClient(
+      Deno.env.get('SUPABASE_URL')!,
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
+    );
+
+    let query = admin
+      .from('drive_accounts')
+      .select('id, drive_accounts_secrets(refresh_token, cached_access_token, token_expires_at)')
+      .eq('user_id', user.id);
+
+    if (targetDriveId) query = query.eq('id', targetDriveId);
+
+    const { data: rows, error: rowErr } = await query;
+    if (rowErr) return json({ error: rowErr.message }, 500);
+
+    const tokens: Record<string, string> = {};
+    const now = Date.now();
+
+    for (const row of rows || []) {
+      const secret = Array.isArray(row.drive_accounts_secrets)
+        ? row.drive_accounts_secrets[0]
+        : row.drive_accounts_secrets;
+      if (!secret?.refresh_token) continue;
+
+      const expMs = secret.token_expires_at ? new Date(secret.token_expires_at).getTime() : 0;
+
+      // Reuse cached access token if > 2 mins remaining
+      if (secret.cached_access_token && expMs - now > 120_000) {
+        tokens[row.id] = secret.cached_access_token;
+        continue;
+      }
+
+      // Refresh via Google OAuth
+      const refreshRes = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: Deno.env.get('GOOGLE_CLIENT_ID')!,
+          client_secret: Deno.env.get('GOOGLE_CLIENT_SECRET')!,
+          refresh_token: secret.refresh_token,
+          grant_type: 'refresh_token',
+        }),
+      });
+
+      const refreshData = await refreshRes.json();
+      if (refreshRes.ok && refreshData.access_token) {
+        const newExp = new Date(now + (refreshData.expires_in || 3600) * 1000).toISOString();
+        await admin
+          .from('drive_accounts_secrets')
+          .update({
+            cached_access_token: refreshData.access_token,
+            token_expires_at: newExp,
+          })
+          .eq('drive_account_id', row.id);
+
+        tokens[row.id] = refreshData.access_token;
+      }
+    }
+
+    return json({ tokens }, 200);
+  } catch (err) {
+    return json({ error: String(err) }, 500);
+  }
+});
+
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  });
+}
+```
+
+---
+
+### 3. Frontend Configuration & Service Worker
+
+#### `package.json`
+```json
+{
+  "name": "harmony",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@ffmpeg/ffmpeg": "^0.12.10",
+    "@ffmpeg/util": "^0.12.1",
+    "@supabase/supabase-js": "^2.49.1",
+    "lucide-react": "^0.475.0",
+    "music-metadata": "^11.0.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.0.0",
+    "vite": "^6.1.0"
+  }
+}
+```
+
+#### `vite.config.js`
+```javascript
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
+
+export default defineConfig({
+  plugins: [react(), tailwindcss()],
+  optimizeDeps: {
+    exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util'],
+  },
+});
+```
+
+#### `index.html`
+```html
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#09090b" />
+    <link rel="manifest" href="/manifest.json" />
+    <title>Harmony</title>
+  </head>
+  <body class="bg-zinc-950 text-zinc-100 antialiased selection:bg-emerald-500/30">
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+```
+
+#### `public/manifest.json`
+```json
+{
+  "name": "Harmony Music",
+  "short_name": "Harmony",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#09090b",
+  "theme_color": "#10b981"
+}
+```
+
+#### `public/sw.js`
+```javascript
+let tokensByDrive = {};
+
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+
+self.addEventListener('message', (event) => {
+  if (event.data?.type === 'SET_DRIVE_TOKENS') {
+    tokensByDrive = { ...tokensByDrive, ...(event.data.tokens || {}) };
+  }
+});
+
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url);
+  if (!url.pathname.startsWith('/drive-stream/')) return;
+
+  // Format: /drive-stream/<driveAccountId>/<driveFileId>
+  const parts = url.pathname.split('/').filter(Boolean);
+  const driveId = parts[1];
+  const fileId = parts[2];
+  const token = tokensByDrive[driveId];
+
+  if (!driveId || !fileId || !token) {
+    event.respondWith(new Response('Missing Drive token', { status: 401 }));
+    return;
+  }
+
+  const headers = new Headers({
+    Authorization: `Bearer ${token}`,
+  });
+
+  const range = event.request.headers.get('Range');
+  if (range) headers.set('Range', range);
+
+  event.respondWith(
+    fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
+      headers,
+      mode: 'cors',
+    })
+  );
+});
+```
+
+#### `src/index.css`
+```css
+@import "tailwindcss";
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #27272a; border-radius: 9999px; }
+```
+
+---
+
+### 4. Core Libraries (`src/lib/`)
+
+#### `src/lib/supabase.js`
+```javascript
+import { createClient } from '@supabase/supabase-js';
+
+export const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
+export const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+export const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID;
+export const ADMIN_UID = import.meta.env.VITE_ADMIN_UID;
+
+export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+export async function fetchDriveTokens(driveAccountId = null) {
+  const { data, error } = await supabase.functions.invoke('get-drive-token', {
+    body: driveAccountId ? { driveAccountId } : {},
+  });
+  if (error) throw error;
+  const tokens = data?.tokens || {};
+
+  // Push fresh tokens to Service Worker
+  if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+    navigator.serviceWorker.controller.postMessage({
+      type: 'SET_DRIVE_TOKENS',
+      tokens,
+    });
+  }
+  return tokens;
+}
+```
+
+#### `src/lib/audioEngine.js`
+```javascript
+import { FFmpeg } from '@ffmpeg/ffmpeg';
+import { toBlobURL } from '@ffmpeg/util';
+import { fetchDriveTokens } from './supabase';
+
+const NATIVE_EXTS = /\.(mp3|m4a|aac|ogg|opus|wav|flac|webm)$/i;
+const FFMPEG_BASE = 'https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm';
+
+class HarmonyAudioEngine {
+  constructor() {
+    this.audio = new Audio();
+    this.audio.preload = 'metadata';
+    this.ffmpeg = null;
+    this.ffmpegLoading = null;
+    this.objectUrl = null;
+    this.currentTrack = null;
+    this.listeners = new Set();
+
+    ['play', 'pause', 'ended', 'timeupdate', 'loadedmetadata', 'error', 'waiting', 'canplay']
+      .forEach((evt) => this.audio.addEventListener(evt, () => this.emit()));
+  }
+
+  subscribe(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  emit() {
+    for (const fn of this.listeners) fn(this.getState());
+  }
+
+  getState() {
+    return {
+      isPlaying: !this.audio.paused,
+      currentTime: this.audio.currentTime || 0,
+      duration: Number.isFinite(this.audio.duration)
+        ? this.audio.duration
+        : (this.currentTrack?.duration_sec || 0),
+      volume: this.audio.volume,
+      currentTrack: this.currentTrack,
+    };
+  }
+
+  async ensureSwReady() {
+    if (!('serviceWorker' in navigator)) return;
+    await navigator.serviceWorker.ready;
+  }
+
+  async loadFFmpeg() {
+    if (this.ffmpeg) return this.ffmpeg;
+    if (this.ffmpegLoading) return this.ffmpegLoading;
+
+    this.ffmpegLoading = (async () => {
+      const ff = new FFmpeg();
+      await ff.load({
+        coreURL: await toBlobURL(`${FFMPEG_BASE}/ffmpeg-core.js`, 'text/javascript'),
+        wasmURL: await toBlobURL(`${FFMPEG_BASE}/ffmpeg-core.wasm`, 'application/wasm'),
+      });
+      this.ffmpeg = ff;
+      return ff;
+    })();
+    return this.ffmpegLoading;
+  }
+
+  async transcodeViaWasm(driveAccountId, fileId, fileName, token) {
+    const res = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) throw new Error('Failed to fetch audio from Google Drive');
+    const bytes = new Uint8Array(await res.arrayBuffer());
+
+    const ff = await this.loadFFmpeg();
+    const ext = fileName.split('.').pop() || 'bin';
+    const inName = `input.${ext}`;
+    const outName = 'output.wav';
+
+    await ff.writeFile(inName, bytes);
+    await ff.exec(['-i', inName, '-vn', '-acodec', 'pcm_s16le', '-ar', '44100', outName]);
+    const outData = await ff.readFile(outName);
+    await ff.deleteFile(inName);
+    await ff.deleteFile(outName);
+
+    return new Blob([outData.buffer], { type: 'audio/wav' });
+  }
+
+  async loadAndPlay(track, seekSeconds = 0, autoPlay = true, onStatus = null) {
+    this.currentTrack = track;
+    if (this.objectUrl) {
+      URL.revokeObjectURL(this.objectUrl);
+      this.objectUrl = null;
+    }
+
+    await this.ensureSwReady();
+    const tokens = await fetchDriveTokens(track.drive_account_id);
+    const token = tokens[track.drive_account_id];
+    if (!token) throw new Error('Could not authorize Google Drive token');
+
+    const isNative =
+      NATIVE_EXTS.test(track.file_name) ||
+      (track.mime_type && this.audio.canPlayType(track.mime_type) !== '');
+
+    if (isNative && navigator.serviceWorker?.controller) {
+      this.audio.src = `/drive-stream/${track.drive_account_id}/${track.drive_file_id}`;
+    } else if (isNative) {
+      // Fallback if SW isn't active on first load
+      onStatus?.('Downloading track...');
+      const res = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${track.drive_file_id}?alt=media`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      const blob = await res.blob();
+      this.objectUrl = URL.createObjectURL(blob);
+      this.audio.src = this.objectUrl;
+    } else {
+      // Universal WASM fallback (WMA, APE, ALAC, AIFF, DSD, AC3, etc.)
+      onStatus?.('Decoding exotic audio format...');
+      const wavBlob = await this.transcodeViaWasm(
+        track.drive_account_id,
+        track.drive_file_id,
+        track.file_name,
+        token
+      );
+      this.objectUrl = URL.createObjectURL(wavBlob);
+      this.audio.src = this.objectUrl;
+      onStatus?.(null);
+    }
+
+    if (seekSeconds > 0) {
+      await new Promise((resolve) => {
+        const onMeta = () => {
+          this.audio.currentTime = seekSeconds;
+          this.audio.removeEventListener('loadedmetadata', onMeta);
+          resolve();
+        };
+        this.audio.addEventListener('loadedmetadata', onMeta);
+      });
+    }
+
+    if (autoPlay) await this.audio.play();
+    this.updateMediaSession(track);
+    this.emit();
+  }
+
+  updateMediaSession(track) {
+    if (!('mediaSession' in navigator) || !track) return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: track.title || track.file_name,
+      artist: track.artist || 'Unknown Artist',
+      album: track.collection || track.album || 'Harmony',
+      artwork: track.cover_data_url
+        ? [{ src: track.cover_data_url, sizes: '128x128', type: 'image/jpeg' }]
+        : [],
+    });
+  }
+
+  play() { return this.audio.play(); }
+  pause() { this.audio.pause(); }
+  seek(sec) { this.audio.currentTime = sec; this.emit(); }
+  setVolume(vol) { this.audio.volume = Math.max(0, Math.min(1, vol)); this.emit(); }
+}
+
+export const audioEngine = new HarmonyAudioEngine();
+```
+
+#### `src/lib/driveSync.js`
+```javascript
+import { parseBlob } from 'music-metadata';
+import { supabase, fetchDriveTokens } from './supabase';
+
+const DRIVE_API = 'https://www.googleapis.com/drive/v3/files';
+const AUDIO_EXTS = /\.(mp3|flac|m4a|aac|ogg|opus|wav|wma|ape|wv|aiff|dsf|ac3|mka|webm)$/i;
+
+async function listFolderPage(folderId, token, pageToken = null) {
+  const q = encodeURIComponent(`'${folderId}' in parents and trashed = false`);
+  const url =
+    `${DRIVE_API}?q=${q}` +
+    `&fields=nextPageToken,files(id,name,mimeType,size,md5Checksum,modifiedTime)` +
+    `&pageSize=1000${pageToken ? `&pageToken=${pageToken}` : ''}`;
+
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (!res.ok) throw new Error(`Drive list failed (${res.status})`);
+  return res.json();
+}
+
+export async function listDriveTopFolders(driveAccountId, parentId = 'root') {
+  const tokens = await fetchDriveTokens(driveAccountId);
+  const token = tokens[driveAccountId];
+  const q = encodeURIComponent(
+    `'${parentId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+  );
+  const res = await fetch(`${DRIVE_API}?q=${q}&fields=files(id,name)&pageSize=100`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await res.json();
+  return data.files || [];
+}
+
+async function compressPictureToDataUrl(picture) {
+  if (!picture?.data) return null;
+  try {
+    const blob = new Blob([picture.data], { type: picture.format || 'image/jpeg' });
+    const bmp = await createImageBitmap(blob);
+    const canvas = document.createElement('canvas');
+    canvas.width = 128;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(bmp, 0, 0, 128, 128);
+    bmp.close();
+    return canvas.toDataURL('image/jpeg', 0.72);
+  } catch {
+    return null;
+  }
+}
+
+async function extractPartialMetadata(file, token) {
+  const fallbackTitle = file.name.replace(/\.[^/.]+$/, '');
+  try {
+    const res = await fetch(`${DRIVE_API}/${file.id}?alt=media`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Range: 'bytes=0-262143',
+      },
+    });
+    if (!res.ok) return { title: fallbackTitle };
+    const blob = await res.blob();
+    const meta = await parseBlob(blob, { skipPostHeaders: true });
+    const cover_data_url = await compressPictureToDataUrl(meta.common?.picture?.[0]);
+    return {
+      title: meta.common?.title || fallbackTitle,
+      artist: meta.common?.artist || 'Unknown Artist',
+      album: meta.common?.album || 'Unknown Album',
+      duration_sec: meta.format?.duration || 0,
+      cover_data_url,
+    };
+  } catch {
+    return { title: fallbackTitle, artist: 'Unknown Artist', album: 'Unknown Album', duration_sec: 0, cover_data_url: null };
+  }
+}
+
+async function walkCollection(folderId, token, collection, subpath = '') {
+  const found = [];
+  let pageToken = null;
+  do {
+    const data = await listFolderPage(folderId, token, pageToken);
+    for (const item of data.files || []) {
+      if (item.mimeType === 'application/vnd.google-apps.folder') {
+        const nextSub = subpath ? `${subpath}/${item.name}` : item.name;
+        found.push(...(await walkCollection(item.id, token, collection, nextSub)));
+      } else if (AUDIO_EXTS.test(item.name) || item.mimeType?.startsWith('audio/')) {
+        found.push({ ...item, collection, subpath });
+      }
+    }
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+  return found;
+}
+
+export async function syncAllDrives(userId, accounts, onProgress) {
+  const tokens = await fetchDriveTokens();
+
+  for (const acc of accounts) {
+    const token = tokens[acc.id];
+    if (!token) continue;
+    onProgress?.(`Scanning ${acc.label}...`);
+
+    // Refresh quota info
+    const aboutRes = await fetch(
+      'https://www.googleapis.com/drive/v3/about?fields=storageQuota(limit,usage)',
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (aboutRes.ok) {
+      const about = await aboutRes.json();
+      await supabase
+        .from('drive_accounts')
+        .update({
+          storage_used_bytes: Number(about?.storageQuota?.usage || 0),
+          storage_limit_bytes: Number(about?.storageQuota?.limit || 16106127360),
+        })
+        .eq('id', acc.id);
+    }
+
+    // List top-level folders inside the Drive's MUSIC folder (ENGLISH, BANGLA, etc.)
+    const topFolders = await listDriveTopFolders(acc.id, acc.root_folder_id || 'root');
+    const remoteFiles = [];
+
+    for (const folder of topFolders) {
+      const colName = folder.name.trim().toUpperCase();
+      onProgress?.(`${acc.label}: scanning ${colName}...`);
+      const files = await walkCollection(folder.id, token, colName);
+      remoteFiles.push(...files);
+    }
+
+    // Compare against existing DB tracks for this Drive
+    const { data: existingRows } = await supabase
+      .from('tracks')
+      .select('id, drive_file_id, modified_time')
+      .eq('drive_account_id', acc.id);
+
+    const existingMap = new Map((existingRows || []).map((r) => [r.drive_file_id, r]));
+    const remoteIds = new Set(remoteFiles.map((f) => f.id));
+
+    // Remove deleted files
+    const toDelete = (existingRows || []).filter((r) => !remoteIds.has(r.drive_file_id)).map((r) => r.id);
+    if (toDelete.length > 0) {
+      await supabase.from('tracks').delete().in('id', toDelete);
+    }
+
+    // Index new or modified files
+    const toProcess = remoteFiles.filter((f) => {
+      const ex = existingMap.get(f.id);
+      return !ex || new Date(ex.modified_time).getTime() !== new Date(f.modifiedTime).getTime();
+    });
+
+    for (let i = 0; i < toProcess.length; i++) {
+      const f = toProcess[i];
+      onProgress?.(`${acc.label}: indexing ${i + 1}/${toProcess.length} (${f.name})`);
+      const meta = await extractPartialMetadata(f, token);
+
+      await supabase.from('tracks').upsert(
+        {
+          user_id: userId,
+          drive_account_id: acc.id,
+          drive_file_id: f.id,
+          collection: f.collection,
+          subpath: f.subpath,
+          file_name: f.name,
+          mime_type: f.mimeType,
+          size_bytes: Number(f.size || 0),
+          md5_checksum: f.md5Checksum || null,
+          title: meta.title,
+          artist: meta.artist,
+          album: meta.album,
+          duration_sec: meta.duration_sec || 0,
+          cover_data_url: meta.cover_data_url || null,
+          modified_time: f.modifiedTime,
+        },
+        { onConflict: 'drive_account_id,drive_file_id' }
+      );
+    }
+  }
+  onProgress?.('Sync complete!');
+}
+
+// Smart overflow uploader from phone SD card MUSIC folder -> Drive with free space
+export async function uploadLocalFolderToDrives(userId, accounts, onProgress) {
+  if (!window.showDirectoryPicker) {
+    throw new Error('Folder picker requires Chrome/Edge on Android or Desktop.');
+  }
+  const dirHandle = await window.showDirectoryPicker({ mode: 'read' });
+  const tokens = await fetchDriveTokens();
+
+  // Existing filenames+sizes across all drives to skip already-uploaded tracks
+  const { data: existingTracks } = await supabase
+    .from('tracks')
+    .select('collection, file_name, size_bytes')
+    .eq('user_id', userId);
+  const existingKeys = new Set(
+    (existingTracks || []).map((t) => `${t.collection}::${t.file_name}::${t.size_bytes}`)
+  );
+
+  // Gather local files per collection folder
+  const localQueue = [];
+  async function walkLocal(handle, collection, subpath = '') {
+    for await (const entry of handle.values()) {
+      if (entry.kind === 'directory') {
+        const nextSub = subpath ? `${subpath}/${entry.name}` : entry.name;
+        await walkLocal(entry, collection, nextSub);
+      } else if (entry.kind === 'file' && AUDIO_EXTS.test(entry.name)) {
+        const file = await entry.getFile();
+        const key = `${collection}::${file.name}::${file.size}`;
+        if (!existingKeys.has(key)) {
+          localQueue.push({ file, collection });
+        }
+      }
+    }
+  }
+
+  for await (const entry of dirHandle.values()) {
+    if (entry.kind === 'directory') {
+      await walkLocal(entry, entry.name.trim().toUpperCase());
+    }
+  }
+
+  if (localQueue.length === 0) {
+    onProgress?.('All SD card tracks are already in Google Drive!');
+    return;
+  }
+
+  // Sort drives by most free space (keeping 200MB buffer)
+  const driveStates = accounts
+    .map((a) => ({
+      ...a,
+      free: Number(a.storage_limit_bytes) - Number(a.storage_used_bytes) - 200 * 1024 * 1024,
+    }))
+    .sort((a, b) => b.free - a.free);
+
+  const folderCache = new Map();
+
+  async function ensureCollectionFolder(acc, collectionName) {
+    const cacheKey = `${acc.id}::${collectionName}`;
+    if (folderCache.has(cacheKey)) return folderCache.get(cacheKey);
+    const token = tokens[acc.id];
+    const existing = await listDriveTopFolders(acc.id, acc.root_folder_id || 'root');
+    const match = existing.find((f) => f.name.trim().toUpperCase() === collectionName);
+    if (match) {
+      folderCache.set(cacheKey, match.id);
+      return match.id;
+    }
+    const createRes = await fetch(DRIVE_API, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: collectionName,
+        mimeType: 'application/vnd.google-apps.folder',
+        parents: [acc.root_folder_id || 'root'],
+      }),
+    });
+    const created = await createRes.json();
+    folderCache.set(cacheKey, created.id);
+    return created.id;
+  }
+
+  for (let i = 0; i < localQueue.length; i++) {
+    const { file, collection } = localQueue[i];
+    const targetDrive = driveStates.find((d) => d.free > file.size);
+    if (!targetDrive) throw new Error('All connected Google Drives are full!');
+
+    onProgress?.(`Uploading ${i + 1}/${localQueue.length}: ${file.name} -> ${targetDrive.label}`);
+    const parentId = await ensureCollectionFolder(targetDrive, collection);
+    const token = tokens[targetDrive.id];
+
+    const metadata = { name: file.name, parents: [parentId] };
+    const form = new FormData();
+    form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+    form.append('file', file);
+
+    const upRes = await fetch(
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      }
+    );
+    if (!upRes.ok) throw new Error(`Upload failed for ${file.name}`);
+    targetDrive.free -= file.size;
+  }
+
+  await syncAllDrives(userId, accounts, onProgress);
+}
+```
+
+---
+
+### 5. Pages & App Entry (`src/`)
+
+#### `src/pages/ConsolePage.jsx` (`/console` Admin Only)
+```jsx
+import { useEffect, useState } from 'react';
+import { HardDrive, RefreshCw, UploadCloud, FolderOpen, Trash2, ArrowLeft, Plus } from 'lucide-react';
+import { supabase, GOOGLE_CLIENT_ID, ADMIN_UID } from '../lib/supabase';
+import { listDriveTopFolders, syncAllDrives, uploadLocalFolderToDrives } from '../lib/driveSync';
+
+export default function ConsolePage({ user }) {
+  const [accounts, setAccounts] = useState([]);
+  const [status, setStatus] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [folderPickerFor, setFolderPickerFor] = useState(null);
+  const [driveFolders, setDriveFolders] = useState([]);
+
+  const isAdmin = !ADMIN_UID || user?.id === ADMIN_UID;
+
+  async function loadAccounts() {
+    const { data } = await supabase
+      .from('drive_accounts')
+      .select('*')
+      .order('created_at', { ascending: true });
+    setAccounts(data || []);
+  }
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    loadAccounts();
+
+    // Handle Google OAuth redirect back to /console?code=...
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('code');
+    if (code) {
+      window.history.replaceState({}, '', '/console');
+      handleOAuthCallback(code);
+    }
+  }, [isAdmin]);
+
+  async function handleOAuthCallback(code) {
+    setBusy(true);
+    setStatus('Linking Google Drive account...');
+    try {
+      const label = sessionStorage.getItem('harmony_pending_drive_label') || '';
+      const { data, error } = await supabase.functions.invoke('drive-oauth', {
+        body: {
+          code,
+          redirectUri: `${window.location.origin}/console`,
+          label,
+        },
+      });
+      if (error || data?.error) throw new Error(data?.error || error.message);
+      setStatus(`Connected ${data.account.google_email}`);
+      await loadAccounts();
+    } catch (e) {
+      setStatus(`Error: ${e.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function connectNewDrive() {
+    const label = prompt('Name this Drive (e.g. Drive 1, Drive 2):', `Drive ${accounts.length + 1}`);
+    if (!label) return;
+    sessionStorage.setItem('harmony_pending_drive_label', label);
+
+    const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+    authUrl.searchParams.set('client_id', GOOGLE_CLIENT_ID);
+    authUrl.searchParams.set('redirect_uri', `${window.location.origin}/console`);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('scope', 'https://www.googleapis.com/auth/drive');
+    authUrl.searchParams.set('access_type', 'offline');
+    authUrl.searchParams.set('prompt', 'consent');
+    window.location.href = authUrl.toString();
+  }
+
+  async function openFolderSelector(acc) {
+    setBusy(true);
+    try {
+      const folders = await listDriveTopFolders(acc.id, 'root');
+      setDriveFolders(folders);
+      setFolderPickerFor(acc);
+    } catch (e) {
+      setStatus(`Error loading folders: ${e.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function setRootFolder(accId, folderId, folderName) {
+    await supabase.from('drive_accounts').update({ root_folder_id: folderId }).eq('id', accId);
+    setFolderPickerFor(null);
+    setStatus(`Set MUSIC root folder to "${folderName}"`);
+    await loadAccounts();
+  }
+
+  async function removeDrive(acc) {
+    if (!confirm(`Disconnect ${acc.label} (${acc.google_email}) and remove its indexed tracks?`)) return;
+    await supabase.from('drive_accounts').delete().eq('id', acc.id);
+    await loadAccounts();
+  }
+
+  async function handleSyncAll() {
+    setBusy(true);
+    try {
+      await syncAllDrives(user.id, accounts, setStatus);
+      await loadAccounts();
+    } catch (e) {
+      setStatus(`Sync error: ${e.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleUploadFromSD() {
+    setBusy(true);
+    try {
+      await uploadLocalFolderToDrives(user.id, accounts, setStatus);
+      await loadAccounts();
+    } catch (e) {
+      setStatus(`Upload error: ${e.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!isAdmin) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-zinc-950 text-zinc-500">
+        404 — Not Found
+      </div>
+    );
+  }
+
+  const fmtGB = (b) => `${(Number(b || 0) / (1024 ** 3)).toFixed(2)} GB`;
+
+  return (
+    <div className="min-h-screen bg-zinc-950 text-zinc-100 p-6 max-w-4xl mx-auto">
+      <div className="flex items-center justify-between mb-8">
+        <div className="flex items-center gap-3">
+          <a href="/" className="p-2 rounded-lg bg-zinc-900 hover:bg-zinc-800">
+            <ArrowLeft className="w-5 h-5" />
+          </a>
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight">Harmony Console</h1>
+            <p className="text-xs text-zinc-400">Multi-Drive Storage Pool & Folder Sync</p>
+          </div>
+        </div>
+
+        <button
+          onClick={connectNewDrive}
+          disabled={busy}
+          className="flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-500 text-zinc-950 font-semibold hover:bg-emerald-400 disabled:opacity-50"
+        >
+          <Plus className="w-4 h-4" /> Add Google Drive
+        </button>
+      </div>
+
+      {status && (
+        <div className="mb-6 p-3 rounded-lg bg-zinc-900 border border-zinc-800 text-sm text-emerald-400">
+          {status}
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-3 mb-6">
+        <button
+          onClick={handleSyncAll}
+          disabled={busy || accounts.length === 0}
+          className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-sm font-medium disabled:opacity-50"
+        >
+          <RefreshCw className={`w-4 h-4 ${busy ? 'animate-spin' : ''}`} />
+          Sync All Drives Now
+        </button>
+
+        <button
+          onClick={handleUploadFromSD}
+          disabled={busy || accounts.length === 0}
+          className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-sm font-medium disabled:opacity-50"
+        >
+          <UploadCloud className="w-4 h-4" />
+          Upload SD Card Folder (Auto-Overflow)
+        </button>
+      </div>
+
+      <div className="space-y-4">
+        {accounts.map((acc) => {
+          const pct = Math.min(
+            100,
+            Math.round((Number(acc.storage_used_bytes) / Math.max(1, Number(acc.storage_limit_bytes))) * 100)
+          );
+          return (
+            <div key={acc.id} className="p-4 rounded-xl bg-zinc-900/70 border border-zinc-800">
+              <div className="flex items-start justify-between gap-4">
+                <div className="flex items-center gap-3">
+                  <HardDrive className="w-8 h-8 text-emerald-400 shrink-0" />
+                  <div>
+                    <h2 className="font-semibold">{acc.label}</h2>
+                    <p className="text-xs text-zinc-400">{acc.google_email}</p>
+                    <p className="text-xs text-zinc-500 mt-1">
+                      Root Folder ID: <code className="text-zinc-300">{acc.root_folder_id}</code>
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => openFolderSelector(acc)}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" /> Pick MUSIC Folder
+                  </button>
+                  <button
+                    onClick={() => removeDrive(acc)}
+                    className="p-1.5 rounded-lg bg-zinc-800 hover:bg-red-950 text-zinc-400 hover:text-red-400"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-4">
+                <div className="flex justify-between text-xs text-zinc-400 mb-1">
+                  <span>{fmtGB(acc.storage_used_bytes)} used</span>
+                  <span>{fmtGB(acc.storage_limit_bytes)} total ({pct}%)</span>
+                </div>
+                <div className="h-2 bg-zinc-800 rounded-full overflow-hidden">
+                  <div className="h-full bg-emerald-500" style={{ width: `${pct}%` }} />
+                </div>
+              </div>
+            </div>
+          );
+        })}
+
+        {accounts.length === 0 && (
+          <div className="text-center py-12 text-zinc-500 border border-dashed border-zinc-800 rounded-xl">
+            No Google Drives linked yet. Click <b>Add Google Drive</b> above.
+          </div>
+        )}
+      </div>
+
+      {folderPickerFor && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-5 w-full max-w-md">
+            <h3 className="font-semibold mb-1">Select Root MUSIC Folder</h3>
+            <p className="text-xs text-zinc-400 mb-4">
+              Choose the folder containing ENGLISH, BANGLA, HINDI, etc. on {folderPickerFor.label}.
+            </p>
+            <div className="space-y-2 max-h-64 overflow-y-auto">
+              <button
+                onClick={() => setRootFolder(folderPickerFor.id, 'root', 'My Drive (Root)')}
+                className="w-full text-left px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-sm"
+              >
+                My Drive (Root)
+              </button>
+              {driveFolders.map((f) => (
+                <button
+                  key={f.id}
+                  onClick={() => setRootFolder(folderPickerFor.id, f.id, f.name)}
+                  className="w-full text-left px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-sm"
+                >
+                  📁 {f.name}
+                </button>
+              ))}
+            </div>
+            <button
+              onClick={() => setFolderPickerFor(null)}
+              className="mt-4 w-full py-2 rounded-lg bg-zinc-800 text-xs text-zinc-400 hover:text-white"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+```
+
+#### `src/pages/PlayerPage.jsx` (`/` Spotify-Style Player + "Play on X Device")
+```jsx
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Play, Pause, SkipBack, SkipForward, Volume2, MonitorSmartphone,
+  Music, Search, Folder, Check, LogOut
+} from 'lucide-react';
+import { supabase } from '../lib/supabase';
+import { audioEngine } from '../lib/audioEngine';
+
+function getDeviceInfo() {
+  let id = localStorage.getItem('harmony_device_id');
+  if (!id) {
+    id = crypto.randomUUID();
+    localStorage.setItem('harmony_device_id', id);
+  }
+  let name = localStorage.getItem('harmony_device_name');
+  if (!name) {
+    const isMobile = /Android|iPhone|iPad/i.test(navigator.userAgent);
+    name = isMobile ? 'Mobile Browser' : 'Desktop Browser';
+    localStorage.setItem('harmony_device_name', name);
+  }
+  return { id, name };
+}
+
+export default function PlayerPage({ user }) {
+  const [tracks, setTracks] = useState([]);
+  const [selectedCollection, setSelectedCollection] = useState('ALL');
+  const [search, setSearch] = useState('');
+  const [playerState, setPlayerState] = useState(audioEngine.getState());
+  const [statusMsg, setStatusMsg] = useState(null);
+
+  // Multi-device ("Play on X Device") state
+  const myDevice = useMemo(() => getDeviceInfo(), []);
+  const [onlineDevices, setOnlineDevices] = useState([]);
+  const [remoteState, setRemoteState] = useState(null);
+  const [showDevices, setShowDevices] = useState(false);
+
+  const channelRef = useRef(null);
+  const tracksRef = useRef([]);
+  tracksRef.current = tracks;
+
+  const isLocalActive = !remoteState?.active_device_id || remoteState.active_device_id === myDevice.id;
+
+  // Load merged tracks across all Google Drives
+  useEffect(() => {
+    supabase
+      .from('tracks')
+      .select('*')
+      .order('title', { ascending: true })
+      .then(({ data }) => setTracks(data || []));
+  }, []);
+
+  // Subscribe to audio engine updates
+  useEffect(() => audioEngine.subscribe(setPlayerState), []);
+
+  // Setup MediaSession lock-screen controls
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+    navigator.mediaSession.setActionHandler('play', () => handleTogglePlay());
+    navigator.mediaSession.setActionHandler('pause', () => handleTogglePlay());
+    navigator.mediaSession.setActionHandler('nexttrack', () => handleNext());
+    navigator.mediaSession.setActionHandler('previoustrack', () => handlePrev());
+  });
+
+  // Setup Supabase Realtime Presence + Remote Playback Sync
+  useEffect(() => {
+    supabase
+      .from('playback_state')
+      .select('*')
+      .eq('user_id', user.id)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (data) setRemoteState(data);
+      });
+
+    const channel = supabase.channel(`harmony-connect:${user.id}`, {
+      config: { presence: { key: myDevice.id } },
+    });
+
+    channel
+      .on('presence', { event: 'sync' }, () => {
+        const state = channel.presenceState();
+        const list = Object.values(state).flat();
+        setOnlineDevices(list);
+      })
+      .on('postgres_changes', {
+        event: '*',
+        schema: 'public',
+        table: 'playback_state',
+        filter: `user_id=eq.${user.id}`,
+      }, (payload) => {
+        setRemoteState(payload.new);
+      })
+      .on('broadcast', { event: 'CMD' }, async ({ payload }) => {
+        if (payload.targetDeviceId !== myDevice.id) return;
+
+        if (payload.action === 'TRANSFER') {
+          const track = tracksRef.current.find((t) => t.id === payload.trackId);
+          if (track) {
+            await audioEngine.loadAndPlay(track, (payload.positionMs || 0) / 1000, payload.isPlaying, setStatusMsg);
+            await syncPlaybackToDb(track.id, payload.positionMs || 0, payload.isPlaying);
+          }
+        } else if (payload.action === 'TOGGLE') {
+          if (audioEngine.audio.paused) await audioEngine.play();
+          else audioEngine.pause();
+          await syncPlaybackToDb(
+            audioEngine.currentTrack?.id,
+            Math.round(audioEngine.audio.currentTime * 1000),
+            !audioEngine.audio.paused
+          );
+        } else if (payload.action === 'SEEK') {
+          audioEngine.seek(payload.positionSec);
+        } else if (payload.action === 'NEXT') {
+          handleNext(true);
+        } else if (payload.action === 'PREV') {
+          handlePrev(true);
+        }
+      })
+      .subscribe(async (status) => {
+        if (status === 'SUBSCRIBED') {
+          await channel.track({
+            device_id: myDevice.id,
+            device_name: myDevice.name,
+            online_at: new Date().toISOString(),
+          });
+        }
+      });
+
+    channelRef.current = channel;
+    return () => { supabase.removeChannel(channel); };
+  }, [user.id]);
+
+  // Auto-advance on track end & periodic DB sync
+  useEffect(() => {
+    const audio = audioEngine.audio;
+    const onEnded = () => { if (isLocalActive) handleNext(true); };
+    audio.addEventListener('ended', onEnded);
+
+    const timer = setInterval(() => {
+      if (isLocalActive && !audio.paused && audioEngine.currentTrack) {
+        syncPlaybackToDb(
+          audioEngine.currentTrack.id,
+          Math.round(audio.currentTime * 1000),
+          true
+        );
+      }
+    }, 5000);
+
+    return () => {
+      audio.removeEventListener('ended', onEnded);
+      clearInterval(timer);
+    };
+  }, [isLocalActive, tracks]);
+
+  async function syncPlaybackToDb(trackId, positionMs, isPlaying, deviceId = myDevice.id, deviceName = myDevice.name) {
+    const payload = {
+      user_id: user.id,
+      active_device_id: deviceId,
+      active_device_name: deviceName,
+      current_track_id: trackId || null,
+      position_ms: positionMs,
+      is_playing: isPlaying,
+      updated_at: new Date().toISOString(),
+    };
+    setRemoteState(payload);
+    await supabase.from('playback_state').upsert(payload, { onConflict: 'user_id' });
+  }
+
+  // Unique collections merged across ALL Google Drives
+  const collections = useMemo(() => {
+    const counts = new Map();
+    for (const t of tracks) {
+      counts.set(t.collection, (counts.get(t.collection) || 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [tracks]);
+
+  const filteredTracks = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return tracks.filter((t) => {
+      if (selectedCollection !== 'ALL' && t.collection !== selectedCollection) return false;
+      if (!q) return true;
+      return (
+        t.title?.toLowerCase().includes(q) ||
+        t.artist?.toLowerCase().includes(q) ||
+        t.album?.toLowerCase().includes(q) ||
+        t.file_name?.toLowerCase().includes(q)
+      );
+    });
+  }, [tracks, selectedCollection, search]);
+
+  async function playTrack(track) {
+    if (!isLocalActive && remoteState?.active_device_id) {
+      // Send directly to the active device
+      channelRef.current?.send({
+        type: 'broadcast',
+        event: 'CMD',
+        payload: {
+          targetDeviceId: remoteState.active_device_id,
+          action: 'TRANSFER',
+          trackId: track.id,
+          positionMs: 0,
+          isPlaying: true,
+        },
+      });
+      return;
+    }
+    await audioEngine.loadAndPlay(track, 0, true, setStatusMsg);
+    await syncPlaybackToDb(track.id, 0, true);
+  }
+
+  async function handleTogglePlay() {
+    if (!isLocalActive && remoteState?.active_device_id) {
+      channelRef.current?.send({
+        type: 'broadcast',
+        event: 'CMD',
+        payload: { targetDeviceId: remoteState.active_device_id, action: 'TOGGLE' },
+      });
+      return;
+    }
+    if (!audioEngine.currentTrack && filteredTracks.length > 0) {
+      return playTrack(filteredTracks[0]);
+    }
+    if (audioEngine.audio.paused) await audioEngine.play();
+    else audioEngine.pause();
+    await syncPlaybackToDb(
+      audioEngine.currentTrack?.id,
+      Math.round(audioEngine.audio.currentTime * 1000),
+      !audioEngine.audio.paused
+    );
+  }
+
+  function handleNext(forceLocal = false) {
+    if (!forceLocal && !isLocalActive && remoteState?.active_device_id) {
+      channelRef.current?.send({
+        type: 'broadcast',
+        event: 'CMD',
+        payload: { targetDeviceId: remoteState.active_device_id, action: 'NEXT' },
+      });
+      return;
+    }
+    const list = filteredTracks.length ? filteredTracks : tracks;
+    if (!list.length) return;
+    const activeId = audioEngine.currentTrack?.id || remoteState?.current_track_id;
+    const idx = list.findIndex((t) => t.id === activeId);
+    const next = list[(idx + 1) % list.length];
+    audioEngine.loadAndPlay(next, 0, true, setStatusMsg);
+    syncPlaybackToDb(next.id, 0, true);
+  }
+
+  function handlePrev(forceLocal = false) {
+    if (!forceLocal && !isLocalActive && remoteState?.active_device_id) {
+      channelRef.current?.send({
+        type: 'broadcast',
+        event: 'CMD',
+        payload: { targetDeviceId: remoteState.active_device_id, action: 'PREV' },
+      });
+      return;
+    }
+    const list = filteredTracks.length ? filteredTracks : tracks;
+    if (!list.length) return;
+    const activeId = audioEngine.currentTrack?.id || remoteState?.current_track_id;
+    const idx = list.findIndex((t) => t.id === activeId);
+    const prev = list[(idx - 1 + list.length) % list.length];
+    audioEngine.loadAndPlay(prev, 0, true, setStatusMsg);
+    syncPlaybackToDb(prev.id, 0, true);
+  }
+
+  async function transferPlayback(targetDevice) {
+    setShowDevices(false);
+    const activeTrackId = audioEngine.currentTrack?.id || remoteState?.current_track_id;
+    if (!activeTrackId) {
+      await syncPlaybackToDb(null, 0, false, targetDevice.device_id, targetDevice.device_name);
+      return;
+    }
+
+    const posMs = isLocalActive
+      ? Math.round(audioEngine.audio.currentTime * 1000)
+      : (remoteState?.position_ms || 0);
+
+    if (targetDevice.device_id === myDevice.id) {
+      // Pull playback to THIS device
+      const track = tracks.find((t) => t.id === activeTrackId);
+      if (track) {
+        await audioEngine.loadAndPlay(track, posMs / 1000, true, setStatusMsg);
+        await syncPlaybackToDb(track.id, posMs, true, myDevice.id, myDevice.name);
+      }
+    } else {
+      // Push playback to OTHER device
+      if (isLocalActive) audioEngine.pause();
+      channelRef.current?.send({
+        type: 'broadcast',
+        event: 'CMD',
+        payload: {
+          targetDeviceId: targetDevice.device_id,
+          action: 'TRANSFER',
+          trackId: activeTrackId,
+          positionMs: posMs,
+          isPlaying: true,
+        },
+      });
+      await syncPlaybackToDb(activeTrackId, posMs, true, targetDevice.device_id, targetDevice.device_name);
+    }
+  }
+
+  function renameThisDevice() {
+    const next = prompt('Rename this device:', myDevice.name);
+    if (!next) return;
+    localStorage.setItem('harmony_device_name', next);
+    window.location.reload();
+  }
+
+  const displayTrack = isLocalActive
+    ? playerState.currentTrack
+    : tracks.find((t) => t.id === remoteState?.current_track_id) || playerState.currentTrack;
+  const displayPlaying = isLocalActive ? playerState.isPlaying : Boolean(remoteState?.is_playing);
+  const fmtTime = (s) => {
+    const m = Math.floor((s || 0) / 60);
+    const sec = Math.floor((s || 0) % 60);
+    return `${m}:${sec.toString().padStart(2, '0')}`;
+  };
+
+  return (
+    <div className="h-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden">
+      <div className="flex-1 flex overflow-hidden">
+        {/* Sidebar: Merged Collections across all Google Drives */}
+        <aside className="w-60 hidden md:flex flex-col border-r border-zinc-900 bg-zinc-950 p-4">
+          <div className="flex items-center justify-between mb-6">
+            <div className="flex items-center gap-2 font-bold text-lg text-emerald-400">
+              <Music className="w-6 h-6" /> Harmony
+            </div>
+            <button onClick={() => supabase.auth.signOut()} title="Sign out" className="text-zinc-500 hover:text-zinc-200">
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+
+          <button
+            onClick={() => setSelectedCollection('ALL')}
+            className={`flex items-center justify-between px-3 py-2 rounded-lg text-sm mb-1 ${
+              selectedCollection === 'ALL' ? 'bg-zinc-800 text-white font-medium' : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            <span>All Songs</span>
+            <span className="text-xs text-zinc-500">{tracks.length}</span>
+          </button>
+
+          <p className="text-[11px] uppercase tracking-wider text-zinc-500 mt-4 mb-2 px-3">Folders</p>
+          <div className="flex-1 overflow-y-auto space-y-1">
+            {collections.map(([name, count]) => (
+              <button
+                key={name}
+                onClick={() => setSelectedCollection(name)}
+                className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm ${
+                  selectedCollection === name ? 'bg-zinc-800 text-emerald-400 font-medium' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                <span className="flex items-center gap-2 truncate">
+                  <Folder className="w-4 h-4 shrink-0" /> {name}
+                </span>
+                <span className="text-xs text-zinc-500">{count}</span>
+              </button>
+            ))}
+          </div>
+        </aside>
+
+        {/* Main Library View */}
+        <main className="flex-1 flex flex-col overflow-hidden">
+          <header className="p-4 border-b border-zinc-900 flex flex-wrap items-center gap-3">
+            {/* Mobile collection selector */}
+            <select
+              value={selectedCollection}
+              onChange={(e) => setSelectedCollection(e.target.value)}
+              className="md:hidden bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2 text-sm"
+            >
+              <option value="ALL">All Songs ({tracks.length})</option>
+              {collections.map(([name, count]) => (
+                <option key={name} value={name}>{name} ({count})</option>
+              ))}
+            </select>
+
+            <div className="relative flex-1 min-w-[200px]">
+              <Search className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search title, artist, album..."
+                className="w-full bg-zinc-900 border border-zinc-800 rounded-full pl-9 pr-4 py-2 text-sm focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+          </header>
+
+          {statusMsg && (
+            <div className="bg-emerald-950/50 border-b border-emerald-900 px-4 py-1.5 text-xs text-emerald-300">
+              {statusMsg}
+            </div>
+          )}
+
+          <div className="flex-1 overflow-y-auto p-3 sm:p-5">
+            <h2 className="text-xl font-bold mb-4">
+              {selectedCollection === 'ALL' ? 'All Music' : selectedCollection}
+              <span className="text-sm font-normal text-zinc-500 ml-2">({filteredTracks.length})</span>
+            </h2>
+
+            <div className="space-y-1">
+              {filteredTracks.map((t) => {
+                const active = displayTrack?.id === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    onClick={() => playTrack(t)}
+                    className={`w-full flex items-center gap-3 p-2.5 rounded-lg text-left transition ${
+                      active ? 'bg-zinc-800/90 text-emerald-400' : 'hover:bg-zinc-900/80'
+                    }`}
+                  >
+                    <img
+                      src={t.cover_data_url || 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"/>'}
+                      alt=""
+                      className="w-10 h-10 rounded bg-zinc-800 object-cover shrink-0"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-medium truncate">{t.title}</p>
+                      <p className="text-xs text-zinc-400 truncate">
+                        {t.artist} • {t.collection}
+                      </p>
+                    </div>
+                    <span className="text-xs text-zinc-500 shrink-0">{fmtTime(t.duration_sec)}</span>
+                  </button>
+                );
+              })}
+
+              {filteredTracks.length === 0 && (
+                <p className="text-sm text-zinc-500 py-10 text-center">No tracks found.</p>
+              )}
+            </div>
+          </div>
+        </main>
+      </div>
+
+      {/* Bottom Now Playing Bar */}
+      <footer className="border-t border-zinc-900 bg-zinc-950/95 px-4 py-3 flex items-center justify-between gap-4 relative">
+        <div className="flex items-center gap-3 min-w-0 w-1/3">
+          {displayTrack ? (
+            <>
+              <img
+                src={displayTrack.cover_data_url || ''}
+                alt=""
+                className="w-12 h-12 rounded-md bg-zinc-800 object-cover shrink-0"
+              />
+              <div className="min-w-0">
+                <p className="text-sm font-semibold truncate">{displayTrack.title}</p>
+                <p className="text-xs text-zinc-400 truncate">{displayTrack.artist}</p>
+              </div>
+            </>
+          ) : (
+            <p className="text-xs text-zinc-500">Pick a track to play</p>
+          )}
+        </div>
+
+        <div className="flex flex-col items-center gap-1.5 w-1/3 max-w-md">
+          <div className="flex items-center gap-4">
+            <button onClick={() => handlePrev()} className="text-zinc-400 hover:text-white">
+              <SkipBack className="w-5 h-5" />
+            </button>
+            <button
+              onClick={handleTogglePlay}
+              className="w-9 h-9 rounded-full bg-white text-black flex items-center justify-center hover:scale-105 transition"
+            >
+              {displayPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+            </button>
+            <button onClick={() => handleNext()} className="text-zinc-400 hover:text-white">
+              <SkipForward className="w-5 h-5" />
+            </button>
+          </div>
+
+          {isLocalActive && (
+            <div className="w-full flex items-center gap-2 text-[11px] text-zinc-400">
+              <span>{fmtTime(playerState.currentTime)}</span>
+              <input
+                type="range"
+                min={0}
+                max={playerState.duration || 100}
+                value={playerState.currentTime}
+                onChange={(e) => audioEngine.seek(Number(e.target.value))}
+                className="flex-1 accent-emerald-500 h-1"
+              />
+              <span>{fmtTime(playerState.duration)}</span>
+            </div>
+          )}
+          {!isLocalActive && (
+            <p className="text-[11px] text-emerald-400">
+              Playing on {remoteState?.active_device_name || 'another device'}
+            </p>
+          )}
+        </div>
+
+        <div className="flex items-center justify-end gap-3 w-1/3">
+          <button
+            onClick={() => setShowDevices((v) => !v)}
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border ${
+              !isLocalActive
+                ? 'border-emerald-500 text-emerald-400 bg-emerald-950/30'
+                : 'border-zinc-800 text-zinc-400 hover:text-white'
+            }`}
+          >
+            <MonitorSmartphone className="w-4 h-4" />
+            <span className="hidden sm:inline">
+              {isLocalActive ? myDevice.name : remoteState?.active_device_name}
+            </span>
+          </button>
+
+          <div className="hidden md:flex items-center gap-1.5">
+            <Volume2 className="w-4 h-4 text-zinc-400" />
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.02}
+              value={playerState.volume}
+              onChange={(e) => audioEngine.setVolume(Number(e.target.value))}
+              className="w-20 accent-emerald-500 h-1"
+            />
+          </div>
+        </div>
+
+        {/* "Play on X Device" Popup */}
+        {showDevices && (
+          <div className="absolute bottom-20 right-4 w-72 bg-zinc-900 border border-zinc-800 rounded-xl shadow-2xl p-3 z-50">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-xs font-semibold text-zinc-300">Connect to a device</span>
+              <button onClick={renameThisDevice} className="text-[11px] text-emerald-400 hover:underline">
+                Rename mine
+              </button>
+            </div>
+            <div className="space-y-1">
+              {onlineDevices.map((d) => {
+                const isActive = (remoteState?.active_device_id || myDevice.id) === d.device_id;
+                return (
+                  <button
+                    key={d.device_id}
+                    onClick={() => transferPlayback(d)}
+                    className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm ${
+                      isActive ? 'bg-emerald-950/60 text-emerald-400' : 'hover:bg-zinc-800 text-zinc-200'
+                    }`}
+                  >
+                    <span className="truncate">
+                      {d.device_name} {d.device_id === myDevice.id ? '(This device)' : ''}
+                    </span>
+                    {isActive && <Check className="w-4 h-4 shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </footer>
+    </div>
+  );
+}
+```
+
+#### `src/App.jsx` & `src/main.jsx`
+```jsx
+// src/App.jsx
+import { useEffect, useState } from 'react';
+import { supabase } from './lib/supabase';
+import PlayerPage from './pages/PlayerPage';
+import ConsolePage from './pages/ConsolePage';
+
+export default function App() {
+  const [session, setSession] = useState(undefined);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [authError, setAuthError] = useState('');
+
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data }) => setSession(data.session));
+    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => setSession(s));
+    return () => sub.subscription.unsubscribe();
+  }, []);
+
+  async function handleLogin(e) {
+    e.preventDefault();
+    setAuthError('');
+    const { error } = await supabase.auth.signInWithPassword({ email, password });
+    if (error) setAuthError(error.message);
+  }
+
+  if (session === undefined) return null;
+
+  if (!session) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-zinc-950 p-4">
+        <form onSubmit={handleLogin} className="w-full max-w-sm bg-zinc-900 border border-zinc-800 p-6 rounded-2xl space-y-4">
+          <h1 className="text-xl font-bold text-center text-emerald-400">Harmony</h1>
+          {authError && <p className="text-xs text-red-400 text-center">{authError}</p>}
+          <input
+            type="email"
+            required
+            placeholder="Email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm"
+          />
+          <input
+            type="password"
+            required
+            placeholder="Password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm"
+          />
+          <button className="w-full py-2.5 rounded-lg bg-emerald-500 text-zinc-950 font-semibold text-sm hover:bg-emerald-400">
+            Sign In
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  const isConsole = window.location.pathname.startsWith('/console');
+  return isConsole ? <ConsolePage user={session.user} /> : <PlayerPage user={session.user} />;
+}
+```
+
+```jsx
+// src/main.jsx
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './App.jsx';
+import './index.css';
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(console.error);
+  });
+}
+
+createRoot(document.getElementById('root')).render(
+  <StrictMode>
+    <App />
+  </StrictMode>
+);
+```
+
+---
+
+### 6. Setup & Free Deployment Steps
+
+1. **Google Cloud Console (Free):**
+   * Create a project $\rightarrow$ enable **Google Drive API**.
+   * **OAuth Consent Screen**: choose External (or Personal mode), add your `example.com` domain and add your Drive Gmail addresses under **Test Users** if not using Personal mode.
+   * **Credentials**: create an **OAuth 2.0 Web Application Client ID** with Authorized Redirect URI:
+     * `https://your-domain.com/console` (and `http://localhost:5173/console` for local testing).
+
+2. **Supabase (Free Tier):**
+   * Run `supabase/schema.sql` in the SQL Editor.
+   * Go to **Authentication $\rightarrow$ Users**: create your one Harmony account, copy its **User UID**, then go to **Authentication $\rightarrow$ Providers/Settings** and **disable "Allow new users to sign up"**.
+   * Deploy the Edge Functions using Supabase CLI:
+     ```bash
+     supabase secrets set GOOGLE_CLIENT_ID="your-client-id" GOOGLE_CLIENT_SECRET="your-client-secret"
+     supabase functions deploy drive-oauth --no-verify-jwt
+     supabase functions deploy get-drive-token --no-verify-jwt
+     ```
+     *(Both functions verify the user JWT securely inside code via `supabaseUser.auth.getUser()`.)*
+
+3. **Environment Variables (`.env` locally & in Cloudflare Pages):**
+   ```env
+   VITE_SUPABASE_URL=https://xxxx.supabase.co
+   VITE_SUPABASE_ANON_KEY=eyJ...
+   VITE_GOOGLE_CLIENT_ID=12345.apps.googleusercontent.com
+   VITE_ADMIN_UID=your-supabase-user-uuid
+   ```
+
+4. **Deploy Free on Cloudflare Pages (Recommended):**
+   * Push repo to GitHub $\rightarrow$ connect to **Cloudflare Pages** (`npm run build`, output folder `dist`). Cloudflare Pages handles `/console` SPA routing automatically and gives you unlimited bandwidth for $0/month.
+   * Open `https://your-app.pages.dev/console`, click **Add Google Drive** for Drive #1, #2, #3..., click **Pick MUSIC Folder** on each, and click **Sync All Drives Now**. All `ENGLISH`, `BANGLA`, `HINDI`, etc. folders across every Drive will appear merged in Harmony!
