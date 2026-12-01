@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Disc3 } from 'lucide-react';
 
 interface AlbumArtProps {
@@ -9,6 +9,10 @@ interface AlbumArtProps {
 
 export function AlbumArt({ src, alt, sizeClass = 'w-10 h-10' }: AlbumArtProps) {
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
 
   if (!src || failed) {
     return (

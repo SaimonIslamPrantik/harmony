@@ -1,7 +1,9 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg';
 import { toBlobURL } from '@ffmpeg/util';
-import { fetchDriveTokens } from './supabase';
+import { fetchDriveTokens, supabase } from './supabase';
 import { getMegaTrackBlob } from './megaSync';
+import { extractMetadataFromBlob } from './driveSync';
+import { getLocalTracks, saveLocalTracks } from './localStore';
 import type { Track } from '../types';
 
 const NATIVE_EXTS = /\.(mp3|m4a|aac|ogg|opus|wav|flac|webm)$/i;
@@ -24,6 +26,8 @@ class HarmonyAudioEngine {
   currentTrack: Track | null = null;
   isBuffering = false;
   listeners = new Set<(state: AudioEngineState) => void>();
+  trackUpdateListeners = new Set<(track: Track) => void>();
+  attemptedCoverBackfill = new Set<string>();
 
   constructor() {
     this.audio = new Audio();
@@ -55,6 +59,13 @@ class HarmonyAudioEngine {
     this.listeners.add(fn);
     return () => {
       this.listeners.delete(fn);
+    };
+  }
+
+  subscribeTrackUpdates(fn: (track: Track) => void): () => void {
+    this.trackUpdateListeners.add(fn);
+    return () => {
+      this.trackUpdateListeners.delete(fn);
     };
   }
 
@@ -131,6 +142,59 @@ class HarmonyAudioEngine {
     return this.transcodeBytesViaWasm(bytes, fileName);
   }
 
+  async backfillMetadataFromBlob(track: Track, blob: Blob): Promise<void> {
+    if (track.cover_data_url || this.attemptedCoverBackfill.has(track.id)) return;
+    this.attemptedCoverBackfill.add(track.id);
+    try {
+      const meta = await extractMetadataFromBlob(blob, track.file_name);
+      if (!meta.cover_data_url && meta.duration_sec === 0) return;
+
+      const updatedTrack: Track = {
+        ...track,
+        cover_data_url: meta.cover_data_url || track.cover_data_url || null,
+        duration_sec: track.duration_sec || meta.duration_sec || 0,
+        artist:
+          !track.artist || track.artist === 'Unknown Artist'
+            ? meta.artist || track.artist
+            : track.artist,
+        album:
+          !track.album || track.album === 'Unknown Album'
+            ? meta.album || track.album
+            : track.album,
+      };
+
+      if (this.currentTrack?.id === track.id) {
+        this.currentTrack = updatedTrack;
+        this.updateMediaSession(updatedTrack);
+        this.emit();
+      }
+      for (const fn of this.trackUpdateListeners) {
+        fn(updatedTrack);
+      }
+
+      // Persist to IndexedDB if present locally or cached
+      const local = await getLocalTracks();
+      const idx = local.findIndex((t) => t.id === track.id);
+      if (idx >= 0) {
+        await saveLocalTracks([{ ...local[idx], ...updatedTrack }]);
+      }
+
+      if (supabase && track.user_id && track.user_id !== 'local') {
+        await supabase
+          .from('tracks')
+          .update({
+            cover_data_url: updatedTrack.cover_data_url,
+            duration_sec: updatedTrack.duration_sec,
+            artist: updatedTrack.artist,
+            album: updatedTrack.album,
+          })
+          .eq('id', track.id);
+      }
+    } catch {
+      // Non-critical metadata enrichment
+    }
+  }
+
   async loadAndPlay(
     track: Track,
     seekSeconds = 0,
@@ -150,8 +214,12 @@ class HarmonyAudioEngine {
       NATIVE_EXTS.test(track.file_name) ||
       Boolean(track.mime_type && this.audio.canPlayType(track.mime_type) !== '');
 
+    let loadedSourceBlob: Blob | null = null;
+    let driveTokenForBackfill: string | null = null;
+
     try {
       if (track.source === 'local' && track.localBlob) {
+        loadedSourceBlob = track.localBlob;
         if (isNative) {
           this.objectUrl = URL.createObjectURL(track.localBlob);
           this.audio.src = this.objectUrl;
@@ -166,6 +234,7 @@ class HarmonyAudioEngine {
       } else if (track.provider === 'mega' || track.source === 'mega') {
         onStatus?.('Downloading track from MEGA...');
         const blob = await getMegaTrackBlob(track, onStatus || undefined);
+        loadedSourceBlob = blob;
         if (isNative) {
           this.objectUrl = URL.createObjectURL(blob);
           this.audio.src = this.objectUrl;
@@ -182,6 +251,7 @@ class HarmonyAudioEngine {
         const tokens = await fetchDriveTokens(track.drive_account_id);
         const token = tokens[track.drive_account_id];
         if (!token) throw new Error('Could not authorize Google Drive token');
+        driveTokenForBackfill = token;
 
         if (isNative && navigator.serviceWorker?.controller) {
           const base = import.meta.env.BASE_URL || '/';
@@ -194,6 +264,7 @@ class HarmonyAudioEngine {
           );
           if (!res.ok) throw new Error(`Drive stream error (${res.status})`);
           const blob = await res.blob();
+          loadedSourceBlob = blob;
           this.objectUrl = URL.createObjectURL(blob);
           this.audio.src = this.objectUrl;
           onStatus?.(null);
@@ -223,6 +294,27 @@ class HarmonyAudioEngine {
 
       if (autoPlay) await this.audio.play();
       this.updateMediaSession(track);
+
+      // Quietly backfill missing album art without delaying playback
+      if (!track.cover_data_url) {
+        if (loadedSourceBlob) {
+          void this.backfillMetadataFromBlob(track, loadedSourceBlob);
+        } else if (driveTokenForBackfill && track.drive_file_id) {
+          const token = driveTokenForBackfill;
+          void fetch(
+            `https://www.googleapis.com/drive/v3/files/${track.drive_file_id}?alt=media`,
+            {
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Range: 'bytes=0-1572863',
+              },
+            }
+          )
+            .then((r) => (r.ok ? r.blob() : null))
+            .then((b) => (b ? this.backfillMetadataFromBlob(track, b) : undefined))
+            .catch(() => {});
+        }
+      }
     } finally {
       this.isBuffering = false;
       this.emit();
@@ -236,7 +328,7 @@ class HarmonyAudioEngine {
       artist: track.artist || 'Unknown Artist',
       album: track.collection || track.album || 'Harmony',
       artwork: track.cover_data_url
-        ? [{ src: track.cover_data_url, sizes: '128x128', type: 'image/jpeg' }]
+        ? [{ src: track.cover_data_url, sizes: '240x240', type: 'image/jpeg' }]
         : [],
     });
   }

@@ -126,6 +126,14 @@ export default function PlayerPage({
 
   useEffect(() => audioEngine.subscribe(setPlayerState), []);
 
+  useEffect(() => {
+    return audioEngine.subscribeTrackUpdates((updated) => {
+      setTracks((prev) =>
+        prev.map((t) => (t.id === updated.id ? { ...t, ...updated } : t))
+      );
+    });
+  }, []);
+
   const collections = useMemo(() => {
     const counts = new Map<string, number>();
     for (const t of tracks) {

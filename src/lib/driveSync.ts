@@ -5,6 +5,133 @@ import type { DriveAccount, Track } from '../types';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3/files';
 export const AUDIO_EXTS = /\.(mp3|flac|m4a|aac|ogg|opus|wav|wma|ape|wv|aiff|dsf|ac3|mka|webm)$/i;
+export const COVER_IMAGE_RE = /^(cover|folder|front|album|albumart|artwork|thumb|art)\.(jpe?g|png|webp|gif|bmp)$/i;
+export const ANY_IMAGE_EXT = /\.(jpe?g|png|webp|gif|bmp)$/i;
+
+export function inferAudioMimeType(fileName: string, explicitMime?: string | null): string {
+  if (explicitMime && explicitMime.startsWith('audio/')) return explicitMime;
+  const ext = (fileName.split('.').pop() || '').toLowerCase();
+  switch (ext) {
+    case 'mp3':
+      return 'audio/mpeg';
+    case 'flac':
+      return 'audio/flac';
+    case 'm4a':
+    case 'mp4':
+      return 'audio/mp4';
+    case 'aac':
+      return 'audio/aac';
+    case 'ogg':
+      return 'audio/ogg';
+    case 'opus':
+      return 'audio/opus';
+    case 'wav':
+      return 'audio/wav';
+    case 'webm':
+      return 'audio/webm';
+    default:
+      return explicitMime || 'audio/mpeg';
+  }
+}
+
+function sniffImageMime(bytes: Uint8Array, declaredFormat?: string): string {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return 'image/png';
+  }
+  if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+    return 'image/gif';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    return 'image/bmp';
+  }
+  if (declaredFormat) {
+    const f = declaredFormat.trim().toLowerCase();
+    if (f === 'jpg' || f === 'jpeg' || f === 'image/jpg') return 'image/jpeg';
+    if (f === 'png') return 'image/png';
+    if (f.startsWith('image/')) return f;
+  }
+  return 'image/jpeg';
+}
+
+function drawCoverSquare(
+  source: ImageBitmap | HTMLImageElement,
+  srcW: number,
+  srcH: number
+): string | null {
+  const size = 240;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  // Center-crop to square so rectangular artwork isn't distorted
+  const side = Math.min(srcW, srcH);
+  const sx = Math.max(0, Math.floor((srcW - side) / 2));
+  const sy = Math.max(0, Math.floor((srcH - side) / 2));
+  ctx.drawImage(source, sx, sy, side, side, 0, 0, size, size);
+  return canvas.toDataURL('image/jpeg', 0.78);
+}
+
+async function decodeImageElement(blob: Blob): Promise<string | null> {
+  const url = URL.createObjectURL(blob);
+  try {
+    return await new Promise<string | null>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          resolve(drawCoverSquare(img, img.naturalWidth || 240, img.naturalHeight || 240));
+        } catch {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = url;
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+export async function compressImageBlobToDataUrl(blob: Blob): Promise<string | null> {
+  if (!blob || blob.size === 0) return null;
+  try {
+    if (typeof createImageBitmap === 'function') {
+      const bmp = await createImageBitmap(blob);
+      try {
+        const result = drawCoverSquare(bmp, bmp.width, bmp.height);
+        if (result) return result;
+      } finally {
+        bmp.close();
+      }
+    }
+  } catch {
+    // Fall through to HTMLImageElement decoder
+  }
+  return decodeImageElement(blob);
+}
 
 interface DriveFileItem {
   id: string;
@@ -50,28 +177,15 @@ export async function listDriveTopFolders(
   return data.files || [];
 }
 
-async function compressPictureToDataUrl(
+export async function compressPictureToDataUrl(
   picture?: { data: Uint8Array; format?: string }
 ): Promise<string | null> {
-  if (!picture?.data) return null;
-  try {
-    const rawBytes = new Uint8Array(picture.data);
-    const blob = new Blob([rawBytes.buffer], { type: picture.format || 'image/jpeg' });
-    const bmp = await createImageBitmap(blob);
-    const canvas = document.createElement('canvas');
-    canvas.width = 128;
-    canvas.height = 128;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      bmp.close();
-      return null;
-    }
-    ctx.drawImage(bmp, 0, 0, 128, 128);
-    bmp.close();
-    return canvas.toDataURL('image/jpeg', 0.72);
-  } catch {
-    return null;
-  }
+  if (!picture?.data || picture.data.length < 16) return null;
+  if (picture.format?.trim() === '-->') return null;
+  const rawBytes = new Uint8Array(picture.data);
+  const mime = sniffImageMime(rawBytes, picture.format);
+  const blob = new Blob([rawBytes.buffer], { type: mime });
+  return compressImageBlobToDataUrl(blob);
 }
 
 export async function extractMetadataFromBlob(
@@ -86,12 +200,22 @@ export async function extractMetadataFromBlob(
 }> {
   const fallbackTitle = fileName.replace(/\.[^/.]+$/, '');
   try {
-    const meta = await parseBlob(blob, { skipPostHeaders: true });
-    const cover_data_url = await compressPictureToDataUrl(meta.common?.picture?.[0]);
+    const typedBlob =
+      blob.type && blob.type.startsWith('audio/')
+        ? blob
+        : new Blob([blob], { type: inferAudioMimeType(fileName, blob.type) });
+    const meta = await parseBlob(typedBlob, { skipPostHeaders: true });
+
+    let cover_data_url: string | null = null;
+    for (const pic of meta.common?.picture || []) {
+      cover_data_url = await compressPictureToDataUrl(pic);
+      if (cover_data_url) break;
+    }
+
     return {
-      title: meta.common?.title || fallbackTitle,
-      artist: meta.common?.artist || 'Unknown Artist',
-      album: meta.common?.album || 'Unknown Album',
+      title: meta.common?.title?.trim() || fallbackTitle,
+      artist: meta.common?.artist?.trim() || 'Unknown Artist',
+      album: meta.common?.album?.trim() || 'Unknown Album',
       duration_sec: meta.format?.duration || 0,
       cover_data_url,
     };
@@ -108,51 +232,93 @@ export async function extractMetadataFromBlob(
 
 async function extractPartialMetadata(file: DriveFileItem, token: string) {
   const fallbackTitle = file.name.replace(/\.[^/.]+$/, '');
+  const empty = {
+    title: fallbackTitle,
+    artist: 'Unknown Artist',
+    album: 'Unknown Album',
+    duration_sec: 0,
+    cover_data_url: null as string | null,
+  };
+
   try {
-    const res = await fetch(`${DRIVE_API}/${file.id}?alt=media`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Range: 'bytes=0-262143',
-      },
-    });
-    if (!res.ok) {
-      return {
-        title: fallbackTitle,
-        artist: 'Unknown Artist',
-        album: 'Unknown Album',
-        duration_sec: 0,
-        cover_data_url: null,
-      };
-    }
-    const blob = await res.blob();
-    return extractMetadataFromBlob(blob, file.name);
-  } catch {
-    return {
-      title: fallbackTitle,
-      artist: 'Unknown Artist',
-      album: 'Unknown Album',
-      duration_sec: 0,
-      cover_data_url: null,
+    const fileSize = Number(file.size || 0);
+    const isMp4Family = /\.(m4a|mp4|aac)$/i.test(file.name);
+
+    const fetchSlice = async (rangeHeader?: string) => {
+      const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+      if (rangeHeader) headers.Range = rangeHeader;
+      const res = await fetch(`${DRIVE_API}/${file.id}?alt=media`, { headers });
+      if (!res.ok) return null;
+      return res.blob();
     };
+
+    // 1. Initial 512KB range covers most ID3/FLAC/Vorbis tags + album art
+    const initialBlob = await fetchSlice('bytes=0-524287');
+    if (!initialBlob) return empty;
+    let meta = await extractMetadataFromBlob(initialBlob, file.name);
+
+    // 2. If artwork is missing (e.g. >512KB embedded cover or trailing M4A moov atom), try larger slice
+    if (!meta.cover_data_url && (fileSize === 0 || fileSize > 524288)) {
+      if (isMp4Family && fileSize > 0 && fileSize <= 12 * 1024 * 1024) {
+        const fullBlob = await fetchSlice();
+        if (fullBlob) {
+          const deeper = await extractMetadataFromBlob(fullBlob, file.name);
+          meta = {
+            ...deeper,
+            title: deeper.title || meta.title,
+            cover_data_url: deeper.cover_data_url || meta.cover_data_url,
+          };
+        }
+      } else {
+        const largerBlob = await fetchSlice('bytes=0-1572863');
+        if (largerBlob) {
+          const deeper = await extractMetadataFromBlob(largerBlob, file.name);
+          meta = {
+            ...deeper,
+            title: deeper.title || meta.title,
+            cover_data_url: deeper.cover_data_url || meta.cover_data_url,
+          };
+        }
+      }
+    }
+
+    return meta;
+  } catch {
+    return empty;
   }
+}
+
+function scoreCoverCandidate(name: string): number {
+  if (/^(cover|folder)\.(jpe?g|png|webp)$/i.test(name)) return 3;
+  if (COVER_IMAGE_RE.test(name)) return 2;
+  if (ANY_IMAGE_EXT.test(name)) return 1;
+  return 0;
 }
 
 async function walkCollection(
   folderId: string,
   token: string,
   collection: string,
-  subpath = ''
+  subpath = '',
+  coverFiles: Map<string, DriveFileItem> = new Map()
 ): Promise<Array<DriveFileItem & { collection: string; subpath: string }>> {
   const found: Array<DriveFileItem & { collection: string; subpath: string }> = [];
   let pageToken: string | null = null;
+  const folderKey = `${collection}::${subpath}`;
+
   do {
     const data = await listFolderPage(folderId, token, pageToken);
     for (const item of data.files || []) {
       if (item.mimeType === 'application/vnd.google-apps.folder') {
         const nextSub = subpath ? `${subpath}/${item.name}` : item.name;
-        found.push(...(await walkCollection(item.id, token, collection, nextSub)));
+        found.push(...(await walkCollection(item.id, token, collection, nextSub, coverFiles)));
       } else if (AUDIO_EXTS.test(item.name) || item.mimeType?.startsWith('audio/')) {
         found.push({ ...item, collection, subpath });
+      } else if (ANY_IMAGE_EXT.test(item.name)) {
+        const existing = coverFiles.get(folderKey);
+        if (!existing || scoreCoverCandidate(item.name) > scoreCoverCandidate(existing.name)) {
+          coverFiles.set(folderKey, item);
+        }
       }
     }
     pageToken = data.nextPageToken || null;
@@ -190,24 +356,27 @@ export async function syncAllDrives(
 
     const topFolders = await listDriveTopFolders(acc.id, acc.root_folder_id || 'root');
     const remoteFiles: Array<DriveFileItem & { collection: string; subpath: string }> = [];
+    const coverFiles = new Map<string, DriveFileItem>();
 
     for (const folder of topFolders) {
       const colName = folder.name.trim().toUpperCase();
       onProgress?.(`${acc.label}: scanning ${colName}...`);
-      const files = await walkCollection(folder.id, token, colName);
+      const files = await walkCollection(folder.id, token, colName, '', coverFiles);
       remoteFiles.push(...files);
     }
 
     const { data: existingRows } = await supabase
       .from('tracks')
-      .select('id, drive_file_id, modified_time')
+      .select('id, drive_file_id, modified_time, cover_data_url')
       .eq('drive_account_id', acc.id);
 
     const existingMap = new Map(
-      (existingRows || []).map((r: { id: string; drive_file_id: string; modified_time: string }) => [
-        r.drive_file_id,
-        r,
-      ])
+      (existingRows || []).map(
+        (r: { id: string; drive_file_id: string; modified_time: string; cover_data_url?: string | null }) => [
+          r.drive_file_id,
+          r,
+        ]
+      )
     );
     const remoteIds = new Set(remoteFiles.map((f) => f.id));
 
@@ -219,16 +388,47 @@ export async function syncAllDrives(
       await supabase.from('tracks').delete().in('id', toDelete);
     }
 
+    // Re-index new files, modified files, or tracks still missing album art
     const toProcess = remoteFiles.filter((f) => {
       const ex = existingMap.get(f.id);
       if (!ex) return true;
+      if (!ex.cover_data_url) return true;
       return new Date(ex.modified_time).getTime() !== new Date(f.modifiedTime || 0).getTime();
     });
+
+    const folderCoverCache = new Map<string, string | null>();
+    async function getFolderCover(collection: string, subpath: string): Promise<string | null> {
+      const key = `${collection}::${subpath}`;
+      if (folderCoverCache.has(key)) return folderCoverCache.get(key) ?? null;
+      const imgFile = coverFiles.get(key) || (subpath ? coverFiles.get(`${collection}::`) : undefined);
+      if (!imgFile) {
+        folderCoverCache.set(key, null);
+        return null;
+      }
+      try {
+        const res = await fetch(`${DRIVE_API}/${imgFile.id}?alt=media`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) {
+          folderCoverCache.set(key, null);
+          return null;
+        }
+        const dataUrl = await compressImageBlobToDataUrl(await res.blob());
+        folderCoverCache.set(key, dataUrl);
+        return dataUrl;
+      } catch {
+        folderCoverCache.set(key, null);
+        return null;
+      }
+    }
 
     for (let i = 0; i < toProcess.length; i++) {
       const f = toProcess[i];
       onProgress?.(`${acc.label}: indexing ${i + 1}/${toProcess.length} (${f.name})`);
       const meta = await extractPartialMetadata(f, token);
+      if (!meta.cover_data_url) {
+        meta.cover_data_url = await getFolderCover(f.collection, f.subpath);
+      }
 
       await supabase.from('tracks').upsert(
         {
@@ -238,7 +438,7 @@ export async function syncAllDrives(
           collection: f.collection,
           subpath: f.subpath,
           file_name: f.name,
-          mime_type: f.mimeType || null,
+          mime_type: inferAudioMimeType(f.name, f.mimeType),
           size_bytes: Number(f.size || 0),
           md5_checksum: f.md5Checksum || null,
           title: meta.title,
@@ -420,15 +620,13 @@ export async function importLocalFilesToLibrary(
   files: FileList | File[],
   onProgress?: (msg: string) => void
 ): Promise<Track[]> {
-  const fileArr = Array.from(files).filter((f) => AUDIO_EXTS.test(f.name) || f.type.startsWith('audio/'));
-  const imported: Track[] = [];
+  const allFiles = Array.from(files);
+  const fileArr = allFiles.filter((f) => AUDIO_EXTS.test(f.name) || f.type.startsWith('audio/'));
+  const coverMap = new Map<string, File>();
 
-  for (let i = 0; i < fileArr.length; i++) {
-    const file = fileArr[i];
-    onProgress?.(`Indexing local track ${i + 1}/${fileArr.length}: ${file.name}`);
-    const relPath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+  const parseRel = (f: File) => {
+    const relPath = (f as File & { webkitRelativePath?: string }).webkitRelativePath || '';
     const segments = relPath.split('/').filter(Boolean);
-    // e.g. MUSIC/ENGLISH/song.mp3 -> ENGLISH, or ENGLISH/song.mp3 -> ENGLISH, or flat -> LOCAL
     const collection =
       segments.length >= 3
         ? segments[1].trim().toUpperCase()
@@ -436,9 +634,42 @@ export async function importLocalFilesToLibrary(
           ? segments[0].trim().toUpperCase()
           : 'LOCAL';
     const subpath = segments.length > 3 ? segments.slice(2, -1).join('/') : '';
+    return { collection, subpath };
+  };
 
-    const slice = file.slice(0, Math.min(file.size, 524288));
-    const meta = await extractMetadataFromBlob(slice, file.name);
+  for (const f of allFiles) {
+    if (ANY_IMAGE_EXT.test(f.name)) {
+      const { collection, subpath } = parseRel(f);
+      const key = `${collection}::${subpath}`;
+      const existing = coverMap.get(key);
+      if (!existing || scoreCoverCandidate(f.name) > scoreCoverCandidate(existing.name)) {
+        coverMap.set(key, f);
+      }
+    }
+  }
+
+  const folderCoverDataCache = new Map<string, string | null>();
+  async function getLocalFolderCover(collection: string, subpath: string): Promise<string | null> {
+    const key = `${collection}::${subpath}`;
+    if (folderCoverDataCache.has(key)) return folderCoverDataCache.get(key) ?? null;
+    const coverFile = coverMap.get(key) || (subpath ? coverMap.get(`${collection}::`) : undefined);
+    const dataUrl = coverFile ? await compressImageBlobToDataUrl(coverFile) : null;
+    folderCoverDataCache.set(key, dataUrl);
+    return dataUrl;
+  }
+
+  const imported: Track[] = [];
+
+  for (let i = 0; i < fileArr.length; i++) {
+    const file = fileArr[i];
+    onProgress?.(`Indexing local track ${i + 1}/${fileArr.length}: ${file.name}`);
+    const { collection, subpath } = parseRel(file);
+
+    // Pass full File object so parseBlob can read trailing M4A moov atoms & large embedded art
+    const meta = await extractMetadataFromBlob(file, file.name);
+    if (!meta.cover_data_url) {
+      meta.cover_data_url = await getLocalFolderCover(collection, subpath);
+    }
     const id = `local-${collection}-${file.name}-${file.size}`;
 
     imported.push({
@@ -449,7 +680,7 @@ export async function importLocalFilesToLibrary(
       collection,
       subpath,
       file_name: file.name,
-      mime_type: file.type || null,
+      mime_type: inferAudioMimeType(file.name, file.type),
       size_bytes: file.size,
       title: meta.title,
       artist: meta.artist,

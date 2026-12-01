@@ -4,9 +4,17 @@ import { supabase } from './supabase';
 import {
   replaceLocalTracksForAccount,
   getLocalAccounts,
+  getLocalTracks,
   saveLocalAccount,
 } from './localStore';
-import { extractMetadataFromBlob, AUDIO_EXTS } from './driveSync';
+import {
+  extractMetadataFromBlob,
+  compressImageBlobToDataUrl,
+  inferAudioMimeType,
+  AUDIO_EXTS,
+  COVER_IMAGE_RE,
+  ANY_IMAGE_EXT,
+} from './driveSync';
 import type { DriveAccount, Track } from '../types';
 
 ensureCryptoSubtle();
@@ -194,23 +202,72 @@ export async function addMegaFolderLink(
 }
 
 async function extractMegaFileMetadata(file: MegaFile) {
-  const fallbackTitle = (file.name || 'Untitled').replace(/\.[^/.]+$/, '');
-  try {
-    const chunk = await file.downloadBuffer({ start: 0, end: 196607 });
-    if (chunk && chunk.length > 0) {
-      const blob = new Blob([new Uint8Array(chunk)]);
-      return await extractMetadataFromBlob(blob, file.name || 'track.mp3');
-    }
-  } catch {
-    // If range request fails, proceed with fallback title
-  }
-  return {
+  const fileName = file.name || 'track.mp3';
+  const fallbackTitle = fileName.replace(/\.[^/.]+$/, '');
+  const empty = {
     title: fallbackTitle,
     artist: 'Unknown Artist',
     album: 'Unknown Album',
     duration_sec: 0,
-    cover_data_url: null,
+    cover_data_url: null as string | null,
   };
+
+  try {
+    const fileSize = Number(file.size || 0);
+    const mime = inferAudioMimeType(fileName);
+    const isMp4Family = /\.(m4a|mp4|aac)$/i.test(fileName);
+
+    const clampEnd = (targetBytes: number) =>
+      fileSize > 0 ? Math.min(targetBytes - 1, Math.max(0, fileSize - 1)) : targetBytes - 1;
+
+    // 1. Initial 512KB range covers most ID3/FLAC/Vorbis tags + album art
+    const firstEnd = clampEnd(524288);
+    const chunk = await file.downloadBuffer({ start: 0, end: firstEnd });
+    if (!chunk || chunk.length === 0) return empty;
+
+    let meta = await extractMetadataFromBlob(
+      new Blob([new Uint8Array(chunk)], { type: mime }),
+      fileName
+    );
+
+    // 2. If artwork is missing (large embedded cover >512KB or trailing M4A moov atom), try larger slice
+    if (!meta.cover_data_url && (fileSize === 0 || fileSize > 524288)) {
+      if (isMp4Family && fileSize > 0 && fileSize <= 12 * 1024 * 1024) {
+        const fullBuf = await file.downloadBuffer({});
+        if (fullBuf && fullBuf.length > 0) {
+          const deeper = await extractMetadataFromBlob(
+            new Blob([new Uint8Array(fullBuf)], { type: mime }),
+            fileName
+          );
+          meta = {
+            ...deeper,
+            title: deeper.title || meta.title,
+            cover_data_url: deeper.cover_data_url || meta.cover_data_url,
+          };
+        }
+      } else {
+        const secondEnd = clampEnd(1572864);
+        if (secondEnd > firstEnd) {
+          const largeChunk = await file.downloadBuffer({ start: 0, end: secondEnd });
+          if (largeChunk && largeChunk.length > 0) {
+            const deeper = await extractMetadataFromBlob(
+              new Blob([new Uint8Array(largeChunk)], { type: mime }),
+              fileName
+            );
+            meta = {
+              ...deeper,
+              title: deeper.title || meta.title,
+              cover_data_url: deeper.cover_data_url || meta.cover_data_url,
+            };
+          }
+        }
+      }
+    }
+
+    return meta;
+  } catch {
+    return empty;
+  }
 }
 
 function findMegaFolderNode(rootNode: any, targetId?: string, folderUrl?: string): any {
@@ -264,6 +321,13 @@ export async function listMegaFolders(
   return dirs;
 }
 
+function scoreMegaCoverName(name: string): number {
+  if (/^(cover|folder)\.(jpe?g|png|webp)$/i.test(name)) return 3;
+  if (COVER_IMAGE_RE.test(name)) return 2;
+  if (ANY_IMAGE_EXT.test(name)) return 1;
+  return 0;
+}
+
 export async function syncMegaAccount(
   account: DriveAccount,
   onProgress?: (msg: string) => void
@@ -271,6 +335,37 @@ export async function syncMegaAccount(
   ensureCryptoSubtle();
   onProgress?.(`Scanning ${account.label}...`);
   const tracks: Track[] = [];
+  const folderCoverFiles = new Map<string, MegaFile>();
+  const folderCoverDataCache = new Map<string, string | null>();
+
+  // Preserve previously extracted covers if a quick sync can't re-read a very large cover
+  const existingLocal = await getLocalTracks();
+  const prevCoverByFileId = new Map<string, string>();
+  for (const t of existingLocal) {
+    if (t.drive_account_id === account.id && t.cover_data_url) {
+      prevCoverByFileId.set(t.drive_file_id, t.cover_data_url);
+    }
+  }
+
+  async function getMegaFolderCover(collection: string, subpath: string): Promise<string | null> {
+    const key = `${collection}::${subpath}`;
+    if (folderCoverDataCache.has(key)) return folderCoverDataCache.get(key) ?? null;
+    const imgFile =
+      folderCoverFiles.get(key) || (subpath ? folderCoverFiles.get(`${collection}::`) : undefined);
+    if (!imgFile) {
+      folderCoverDataCache.set(key, null);
+      return null;
+    }
+    try {
+      const buf = await imgFile.downloadBuffer({});
+      const dataUrl = await compressImageBlobToDataUrl(new Blob([new Uint8Array(buf)]));
+      folderCoverDataCache.set(key, dataUrl);
+      return dataUrl;
+    } catch {
+      folderCoverDataCache.set(key, null);
+      return null;
+    }
+  }
 
   if (account.extra_config?.megaType === 'folder') {
     const url = account.extra_config?.folderUrl || account.root_folder_id;
@@ -300,6 +395,12 @@ export async function syncMegaAccount(
             collection: currentCollection,
             subpath: currentSubpath,
           });
+        } else if (ANY_IMAGE_EXT.test(childName)) {
+          const folderKey = `${currentCollection}::${currentSubpath}`;
+          const existingImg = folderCoverFiles.get(folderKey);
+          if (!existingImg || scoreMegaCoverName(childName) > scoreMegaCoverName(existingImg.name || '')) {
+            folderCoverFiles.set(folderKey, child);
+          }
         }
       }
     }
@@ -308,10 +409,18 @@ export async function syncMegaAccount(
 
     for (let i = 0; i < audioItems.length; i++) {
       const item = audioItems[i];
-      onProgress?.(`${account.label}: indexing ${i + 1}/${audioItems.length} (${item.file.name})`);
+      const fileName = item.file.name || 'track.mp3';
+      onProgress?.(`${account.label}: indexing ${i + 1}/${audioItems.length} (${fileName})`);
       const meta = await extractMegaFileMetadata(item.file);
-      const fileId = item.file.nodeId || item.file.downloadId || `${item.collection}-${item.file.name}`;
+      const fileId = item.file.nodeId || item.file.downloadId || `${item.collection}-${fileName}`;
       const trackId = `mega-${account.id}-${fileId}`;
+
+      if (!meta.cover_data_url) {
+        meta.cover_data_url =
+          (await getMegaFolderCover(item.collection, item.subpath)) ||
+          prevCoverByFileId.get(fileId) ||
+          null;
+      }
 
       tracks.push({
         id: trackId,
@@ -321,8 +430,8 @@ export async function syncMegaAccount(
         provider: 'mega',
         collection: item.collection,
         subpath: item.subpath,
-        file_name: item.file.name || 'track.mp3',
-        mime_type: 'audio/mpeg',
+        file_name: fileName,
+        mime_type: inferAudioMimeType(fileName),
         size_bytes: Number(item.file.size || 0),
         title: meta.title,
         artist: meta.artist,
@@ -365,16 +474,24 @@ export async function syncMegaAccount(
     function walkStorage(node: any, colName: string, subpath = '') {
       if (!node?.children) return;
       for (const child of node.children) {
+        const childName = child.name || '';
         if (child.directory) {
-          const nextCol = colName === 'ROOT' ? child.name.trim().toUpperCase() : colName;
-          const nextSub = subpath ? `${subpath}/${child.name}` : child.name;
+          const nextCol = colName === 'ROOT' ? childName.trim().toUpperCase() : colName;
+          const nextSub = subpath ? `${subpath}/${childName}` : childName;
           walkStorage(child, nextCol, nextSub);
-        } else if (AUDIO_EXTS.test(child.name || '')) {
+        } else if (AUDIO_EXTS.test(childName)) {
           audioItems.push({
             file: child,
             collection: colName === 'ROOT' ? defaultCollection : colName,
             subpath,
           });
+        } else if (ANY_IMAGE_EXT.test(childName)) {
+          const actualCol = colName === 'ROOT' ? defaultCollection : colName;
+          const folderKey = `${actualCol}::${subpath}`;
+          const existingImg = folderCoverFiles.get(folderKey);
+          if (!existingImg || scoreMegaCoverName(childName) > scoreMegaCoverName(existingImg.name || '')) {
+            folderCoverFiles.set(folderKey, child);
+          }
         }
       }
     }
@@ -383,10 +500,18 @@ export async function syncMegaAccount(
 
     for (let i = 0; i < audioItems.length; i++) {
       const item = audioItems[i];
-      onProgress?.(`${account.label}: indexing ${i + 1}/${audioItems.length} (${item.file.name})`);
+      const fileName = item.file.name || 'track.mp3';
+      onProgress?.(`${account.label}: indexing ${i + 1}/${audioItems.length} (${fileName})`);
       const meta = await extractMegaFileMetadata(item.file);
-      const fileId = item.file.nodeId || item.file.downloadId || item.file.name;
+      const fileId = item.file.nodeId || item.file.downloadId || fileName;
       const trackId = `mega-${account.id}-${fileId}`;
+
+      if (!meta.cover_data_url) {
+        meta.cover_data_url =
+          (await getMegaFolderCover(item.collection, item.subpath)) ||
+          prevCoverByFileId.get(fileId) ||
+          null;
+      }
 
       tracks.push({
         id: trackId,
@@ -396,8 +521,8 @@ export async function syncMegaAccount(
         provider: 'mega',
         collection: item.collection,
         subpath: item.subpath,
-        file_name: item.file.name || 'track.mp3',
-        mime_type: 'audio/mpeg',
+        file_name: fileName,
+        mime_type: inferAudioMimeType(fileName),
         size_bytes: Number(item.file.size || 0),
         title: meta.title,
         artist: meta.artist,
