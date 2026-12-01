@@ -2,14 +2,20 @@
 create table if not exists public.drive_accounts (
   id uuid primary key default gen_random_uuid(),
   user_id uuid references auth.users(id) on delete cascade not null,
+  provider text default 'google',  -- 'google' or 'mega'
   label text not null,
-  google_email text not null,
+  google_email text not null,      -- email or mega identifier
   root_folder_id text default 'root',
   storage_used_bytes bigint default 0,
   storage_limit_bytes bigint default 16106127360,
+  extra_config jsonb default '{}'::jsonb,
   created_at timestamptz default now(),
   unique(user_id, google_email)
 );
+
+-- Ensure migration on existing tables
+alter table public.drive_accounts add column if not exists provider text default 'google';
+alter table public.drive_accounts add column if not exists extra_config jsonb default '{}'::jsonb;
 
 -- 2. Refresh tokens & cached access tokens (NO client RLS = Edge Functions only)
 create table if not exists public.drive_accounts_secrets (
@@ -38,8 +44,11 @@ create table if not exists public.tracks (
   cover_data_url text,
   modified_time timestamptz,
   created_at timestamptz default now(),
+  provider text default 'google',
   unique(drive_account_id, drive_file_id)
 );
+
+alter table public.tracks add column if not exists provider text default 'google';
 
 create index if not exists idx_tracks_user_collection on public.tracks(user_id, collection);
 create index if not exists idx_tracks_md5 on public.tracks(user_id, md5_checksum);

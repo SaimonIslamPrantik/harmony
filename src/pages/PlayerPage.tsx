@@ -108,7 +108,10 @@ export default function PlayerPage({
           .order('title', { ascending: true });
         cloudTracks = (data as Track[]) || [];
       }
-      const combined = [...cloudTracks, ...localTracks].sort((a, b) =>
+      const trackMap = new Map<string, Track>();
+      for (const t of localTracks) trackMap.set(t.id, t);
+      for (const t of cloudTracks) trackMap.set(t.id, t);
+      const combined = Array.from(trackMap.values()).sort((a, b) =>
         (a.title || '').localeCompare(b.title || '')
       );
       setTracks(combined);
@@ -749,6 +752,7 @@ export default function PlayerPage({
                         <p className="text-xs text-zinc-400 truncate">
                           {t.artist} · {t.collection}
                           {t.album && t.album !== 'Unknown Album' ? ` · ${t.album}` : ''}
+                          {t.provider === 'mega' ? ' · MEGA' : t.source === 'local' ? ' · Local' : ' · Google Drive'}
                         </p>
                       </div>
                       <span className="text-xs font-mono tabular-nums text-zinc-500 shrink-0">

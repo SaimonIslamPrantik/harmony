@@ -44,17 +44,30 @@ export async function fetchDriveTokens(
 ): Promise<Record<string, string>> {
   if (!supabase) return {};
 
-  const { data, error } = await supabase.functions.invoke('get-drive-token', {
-    body: driveAccountId ? { driveAccountId } : {},
-  });
-  if (error) throw error;
-  const tokens: Record<string, string> = data?.tokens || {};
-
-  if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
-    navigator.serviceWorker.controller.postMessage({
-      type: 'SET_DRIVE_TOKENS',
-      tokens,
+  try {
+    const { data, error } = await supabase.functions.invoke('get-drive-token', {
+      body: driveAccountId ? { driveAccountId } : {},
     });
+    if (error) {
+      throw new Error(
+        `Failed to contact Supabase Edge Function 'get-drive-token'. Please ensure Edge Functions are deployed (run: supabase functions deploy get-drive-token).`
+      );
+    }
+    const tokens: Record<string, string> = data?.tokens || {};
+
+    if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+      navigator.serviceWorker.controller.postMessage({
+        type: 'SET_DRIVE_TOKENS',
+        tokens,
+      });
+    }
+    return tokens;
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Edge Function')) {
+      throw err;
+    }
+    throw new Error(
+      `Could not reach 'get-drive-token' Edge Function. Verify your Supabase URL, anon key, and function deployments.`
+    );
   }
-  return tokens;
 }

@@ -264,26 +264,41 @@ export async function uploadLocalFolderToDrives(
   accounts: DriveAccount[],
   onProgress?: (msg: string) => void
 ): Promise<void> {
-  if (!supabase) throw new Error('Supabase is not configured.');
   const picker = (window as DirectoryPickerWindow).showDirectoryPicker;
   if (!picker) {
     throw new Error('Folder picker requires Chrome or Edge on Android or Desktop.');
   }
 
-  const dirHandle = await picker({ mode: 'read' });
-  const tokens = await fetchDriveTokens();
-
-  const { data: existingTracks } = await supabase
-    .from('tracks')
-    .select('collection, file_name, size_bytes')
-    .eq('user_id', userId);
-
-  const existingKeys = new Set(
-    (existingTracks || []).map(
-      (t: { collection: string; file_name: string; size_bytes: number }) =>
-        `${t.collection}::${t.file_name}::${t.size_bytes}`
-    )
+  // Writable accounts: Google Drives and MEGA accounts (not read-only folder links)
+  const writableAccounts = accounts.filter(
+    (a) => a.provider !== 'mega' || a.extra_config?.megaType === 'account'
   );
+  if (writableAccounts.length === 0) {
+    throw new Error('Connect at least one Google Drive or writable MEGA account with available storage.');
+  }
+
+  const dirHandle = await picker({ mode: 'read' });
+
+  // Get existing tracks from Supabase or IndexedDB
+  let existingKeys = new Set<string>();
+  if (supabase && userId && userId !== 'local') {
+    const { data: existingTracks } = await supabase
+      .from('tracks')
+      .select('collection, file_name, size_bytes')
+      .eq('user_id', userId);
+    existingKeys = new Set(
+      (existingTracks || []).map(
+        (t: { collection: string; file_name: string; size_bytes: number }) =>
+          `${t.collection}::${t.file_name}::${t.size_bytes}`
+      )
+    );
+  } else {
+    const { getLocalTracks } = await import('./localStore');
+    const local = await getLocalTracks();
+    existingKeys = new Set(
+      local.map((t) => `${t.collection}::${t.file_name}::${t.size_bytes}`)
+    );
+  }
 
   const localQueue: Array<{ file: File; collection: string }> = [];
 
@@ -308,11 +323,17 @@ export async function uploadLocalFolderToDrives(
   }
 
   if (localQueue.length === 0) {
-    onProgress?.('All local tracks are already synced to Google Drive.');
+    onProgress?.('All local tracks are already synced across your connected cloud drives.');
     return;
   }
 
-  const driveStates = accounts
+  const hasGoogle = writableAccounts.some((a) => a.provider !== 'mega');
+  let tokens: Record<string, string> = {};
+  if (hasGoogle && supabase) {
+    tokens = await fetchDriveTokens();
+  }
+
+  const driveStates = writableAccounts
     .map((a) => ({
       ...a,
       free: Number(a.storage_limit_bytes) - Number(a.storage_used_bytes) - 200 * 1024 * 1024,
@@ -349,33 +370,50 @@ export async function uploadLocalFolderToDrives(
     return created.id;
   }
 
+  const { uploadTrackToMega, syncMegaAccount } = await import('./megaSync');
+  const touchedDriveIds = new Set<string>();
+
   for (let i = 0; i < localQueue.length; i++) {
     const { file, collection } = localQueue[i];
     const targetDrive = driveStates.find((d) => d.free > file.size);
-    if (!targetDrive) throw new Error('All connected Google Drives are full.');
+    if (!targetDrive) throw new Error('All connected cloud drives are full.');
 
     onProgress?.(`Uploading ${i + 1}/${localQueue.length}: ${file.name} -> ${targetDrive.label}`);
-    const parentId = await ensureCollectionFolder(targetDrive, collection);
-    const token = tokens[targetDrive.id];
+    touchedDriveIds.add(targetDrive.id);
 
-    const metadata = { name: file.name, parents: [parentId] };
-    const form = new FormData();
-    form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
-    form.append('file', file);
+    if (targetDrive.provider === 'mega') {
+      await uploadTrackToMega(targetDrive, collection, file, onProgress);
+    } else {
+      const parentId = await ensureCollectionFolder(targetDrive, collection);
+      const token = tokens[targetDrive.id];
 
-    const upRes = await fetch(
-      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
-      {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-        body: form,
-      }
-    );
-    if (!upRes.ok) throw new Error(`Upload failed for ${file.name}`);
+      const metadata = { name: file.name, parents: [parentId] };
+      const form = new FormData();
+      form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+      form.append('file', file);
+
+      const upRes = await fetch(
+        'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body: form,
+        }
+      );
+      if (!upRes.ok) throw new Error(`Upload failed for ${file.name}`);
+    }
+
     targetDrive.free -= file.size;
   }
 
-  await syncAllDrives(userId, accounts, onProgress);
+  // Resync touched accounts
+  for (const acc of writableAccounts.filter((a) => touchedDriveIds.has(a.id))) {
+    if (acc.provider === 'mega') {
+      await syncMegaAccount(acc, onProgress);
+    } else {
+      await syncAllDrives(userId, [acc], onProgress);
+    }
+  }
 }
 
 export async function importLocalFilesToLibrary(

@@ -1,16 +1,20 @@
-import type { Track } from '../types';
+import type { DriveAccount, Track } from '../types';
 
 const DB_NAME = 'harmony-local-library';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const TRACKS_STORE = 'tracks';
+const ACCOUNTS_STORE = 'accounts';
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (e) => {
       const db = req.result;
       if (!db.objectStoreNames.contains(TRACKS_STORE)) {
         db.createObjectStore(TRACKS_STORE, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(ACCOUNTS_STORE)) {
+        db.createObjectStore(ACCOUNTS_STORE, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -51,6 +55,55 @@ export async function clearLocalTracks(): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(TRACKS_STORE, 'readwrite');
     tx.objectStore(TRACKS_STORE).clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function getLocalAccounts(): Promise<DriveAccount[]> {
+  try {
+    const db = await openDB();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(ACCOUNTS_STORE, 'readonly');
+      const store = tx.objectStore(ACCOUNTS_STORE);
+      const req = store.getAll();
+      req.onsuccess = () => resolve((req.result as DriveAccount[]) || []);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function saveLocalAccount(account: DriveAccount): Promise<void> {
+  const db = await openDB();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(ACCOUNTS_STORE, 'readwrite');
+    const store = tx.objectStore(ACCOUNTS_STORE);
+    store.put(account);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function deleteLocalAccount(accountId: string): Promise<void> {
+  const db = await openDB();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([ACCOUNTS_STORE, TRACKS_STORE], 'readwrite');
+    const accStore = tx.objectStore(ACCOUNTS_STORE);
+    accStore.delete(accountId);
+
+    const trackStore = tx.objectStore(TRACKS_STORE);
+    const getAllReq = trackStore.getAll();
+    getAllReq.onsuccess = () => {
+      const all = (getAllReq.result as Track[]) || [];
+      for (const t of all) {
+        if (t.drive_account_id === accountId) {
+          trackStore.delete(t.id);
+        }
+      }
+    };
+
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });

@@ -1,6 +1,7 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg';
 import { toBlobURL } from '@ffmpeg/util';
 import { fetchDriveTokens } from './supabase';
+import { getMegaTrackBlob } from './megaSync';
 import type { Track } from '../types';
 
 const NATIVE_EXTS = /\.(mp3|m4a|aac|ogg|opus|wav|flac|webm)$/i;
@@ -157,6 +158,20 @@ class HarmonyAudioEngine {
         } else {
           onStatus?.('Decoding audio format via WebAssembly...');
           const bytes = new Uint8Array(await track.localBlob.arrayBuffer());
+          const wavBlob = await this.transcodeBytesViaWasm(bytes, track.file_name);
+          this.objectUrl = URL.createObjectURL(wavBlob);
+          this.audio.src = this.objectUrl;
+          onStatus?.(null);
+        }
+      } else if (track.provider === 'mega' || track.source === 'mega') {
+        onStatus?.('Downloading track from MEGA...');
+        const blob = await getMegaTrackBlob(track, onStatus || undefined);
+        if (isNative) {
+          this.objectUrl = URL.createObjectURL(blob);
+          this.audio.src = this.objectUrl;
+        } else {
+          onStatus?.('Decoding audio format via WebAssembly...');
+          const bytes = new Uint8Array(await blob.arrayBuffer());
           const wavBlob = await this.transcodeBytesViaWasm(bytes, track.file_name);
           this.objectUrl = URL.createObjectURL(wavBlob);
           this.audio.src = this.objectUrl;

@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
+  Cloud,
   FolderOpen,
   HardDrive,
+  Link as LinkIcon,
   Plus,
   RefreshCw,
   Trash2,
@@ -21,7 +23,17 @@ import {
   syncAllDrives,
   uploadLocalFolderToDrives,
 } from '../lib/driveSync';
-import { clearLocalTracks, getLocalTracks } from '../lib/localStore';
+import {
+  clearLocalTracks,
+  getLocalTracks,
+  getLocalAccounts,
+  deleteLocalAccount,
+} from '../lib/localStore';
+import {
+  loginMegaAccount,
+  addMegaFolderLink,
+  syncMegaAccount,
+} from '../lib/megaSync';
 import type { DriveAccount } from '../types';
 
 interface ConsolePageProps {
@@ -42,9 +54,18 @@ export default function ConsolePage({
   const [folderPickerFor, setFolderPickerFor] = useState<DriveAccount | null>(null);
   const [driveFolders, setDriveFolders] = useState<Array<{ id: string; name: string }>>([]);
 
-  // Modals replacing browser prompt/confirm
-  const [showAddDriveModal, setShowAddDriveModal] = useState(false);
-  const [newDriveLabel, setNewDriveLabel] = useState('');
+  // Google Drive Modal
+  const [showAddGoogleModal, setShowAddGoogleModal] = useState(false);
+  const [newGoogleLabel, setNewGoogleLabel] = useState('');
+
+  // MEGA.nz Modal
+  const [showAddMegaModal, setShowAddMegaModal] = useState(false);
+  const [megaTab, setMegaTab] = useState<'account' | 'folder'>('account');
+  const [megaEmail, setMegaEmail] = useState('');
+  const [megaPassword, setMegaPassword] = useState('');
+  const [megaFolderUrl, setMegaFolderUrl] = useState('');
+  const [megaLabel, setMegaLabel] = useState('');
+
   const [confirmRemoveAcc, setConfirmRemoveAcc] = useState<DriveAccount | null>(null);
   const [localTrackCount, setLocalTrackCount] = useState(0);
 
@@ -53,16 +74,21 @@ export default function ConsolePage({
   const cloudReady = Boolean(isSupabaseConfigured && supabase && userId);
 
   async function loadAccounts() {
-    if (!supabase || !userId) return;
-    const { data, error } = await supabase
-      .from('drive_accounts')
-      .select('*')
-      .order('created_at', { ascending: true });
-    if (error) {
-      setErrorMsg(error.message);
-      return;
+    const localAccs = await getLocalAccounts();
+    let cloudAccs: DriveAccount[] = [];
+    if (supabase && userId) {
+      const { data, error } = await supabase
+        .from('drive_accounts')
+        .select('*')
+        .order('created_at', { ascending: true });
+      if (!error && data) {
+        cloudAccs = data as DriveAccount[];
+      }
     }
-    setAccounts((data as DriveAccount[]) || []);
+    const accMap = new Map<string, DriveAccount>();
+    for (const a of localAccs) accMap.set(a.id, a);
+    for (const a of cloudAccs) accMap.set(a.id, a);
+    setAccounts(Array.from(accMap.values()));
   }
 
   async function refreshLocalCount() {
@@ -72,12 +98,12 @@ export default function ConsolePage({
 
   useEffect(() => {
     refreshLocalCount();
-    if (!isAdmin || !cloudReady) return;
+    if (!isAdmin) return;
     loadAccounts();
 
     const params = new URLSearchParams(window.location.search);
     const code = params.get('code');
-    if (code) {
+    if (code && cloudReady) {
       const basePath = import.meta.env.BASE_URL || '/';
       window.history.replaceState({}, '', `${basePath}console`);
       handleOAuthCallback(code);
@@ -103,28 +129,37 @@ export default function ConsolePage({
         },
       });
       if (error || data?.error) throw new Error(data?.error || error?.message || 'OAuth failed');
-      setStatus(`Connected ${data.account.google_email}`);
-      await loadAccounts();
+      setStatus(`Connected Google Drive: ${data.account.google_email}`);
     } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
+      let rawMsg = e instanceof Error ? e.message : String(e);
+      if (
+        rawMsg.includes('Failed to send a request to the Edge Function') ||
+        rawMsg.includes('FunctionsFetchError') ||
+        rawMsg.includes('FunctionsRelayError')
+      ) {
+        rawMsg =
+          "Could not reach Supabase Edge Function 'drive-oauth'. Ensure the function is deployed (`supabase functions deploy drive-oauth`) and secrets are set (`supabase secrets set GOOGLE_CLIENT_ID=... GOOGLE_CLIENT_SECRET=...`). Or use MEGA.nz storage which works directly without Edge Functions or Google Console!";
+      }
+      setErrorMsg(rawMsg);
       setStatus('');
     } finally {
       setBusy(false);
     }
   }
 
-  function startDriveOAuth() {
+  function startGoogleDriveOAuth() {
     if (!GOOGLE_CLIENT_ID || GOOGLE_CLIENT_ID.includes('your-google-oauth-client-id')) {
       setErrorMsg('Set VITE_GOOGLE_CLIENT_ID in GitHub Secrets before linking Google Drive.');
-      setShowAddDriveModal(false);
+      setShowAddGoogleModal(false);
       return;
     }
-    const label = newDriveLabel.trim() || `Drive ${accounts.length + 1}`;
+    const googleCount = accounts.filter((a) => a.provider !== 'mega').length;
+    const label = newGoogleLabel.trim() || `Drive ${googleCount + 1}`;
     const basePath = import.meta.env.BASE_URL || '/';
     const redirectUri = `${window.location.origin}${basePath}`;
     sessionStorage.setItem('harmony_pending_drive_label', label);
     sessionStorage.setItem('harmony_oauth_redirect_uri', redirectUri);
-    setShowAddDriveModal(false);
+    setShowAddGoogleModal(false);
 
     const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     authUrl.searchParams.set('client_id', GOOGLE_CLIENT_ID);
@@ -135,6 +170,46 @@ export default function ConsolePage({
     authUrl.searchParams.set('prompt', 'consent');
     authUrl.searchParams.set('state', 'harmony-drive-oauth');
     window.location.href = authUrl.toString();
+  }
+
+  async function handleConnectMega(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setErrorMsg('');
+    try {
+      if (megaTab === 'account') {
+        if (!megaEmail || !megaPassword) {
+          throw new Error('Please enter your MEGA email and password.');
+        }
+        setStatus('Logging into MEGA & fetching quota...');
+        const acc = await loginMegaAccount(megaEmail, megaPassword, megaLabel, userId || 'local');
+        setShowAddMegaModal(false);
+        setMegaPassword('');
+        setStatus(`Connected ${acc.label}! Indexing music...`);
+        await loadAccounts();
+        await syncMegaAccount(acc, setStatus);
+        await loadAccounts();
+        onLocalLibraryChanged();
+      } else {
+        if (!megaFolderUrl) {
+          throw new Error('Please enter a MEGA shared folder link.');
+        }
+        setStatus('Connecting to MEGA shared folder link...');
+        const acc = await addMegaFolderLink(megaFolderUrl, megaLabel, userId || 'local');
+        setShowAddMegaModal(false);
+        setMegaFolderUrl('');
+        setStatus(`Added ${acc.label}! Indexing songs...`);
+        await loadAccounts();
+        await syncMegaAccount(acc, setStatus);
+        await loadAccounts();
+        onLocalLibraryChanged();
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setStatus('');
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function openFolderSelector(acc: DriveAccount) {
@@ -152,21 +227,27 @@ export default function ConsolePage({
   }
 
   async function setRootFolder(accId: string, folderId: string, folderName: string) {
-    if (!supabase) return;
-    await supabase.from('drive_accounts').update({ root_folder_id: folderId }).eq('id', accId);
+    if (supabase) {
+      await supabase.from('drive_accounts').update({ root_folder_id: folderId }).eq('id', accId);
+    }
     setFolderPickerFor(null);
     setStatus(`Set MUSIC root folder to "${folderName}"`);
     await loadAccounts();
   }
 
   async function confirmDisconnectDrive() {
-    if (!supabase || !confirmRemoveAcc) return;
+    if (!confirmRemoveAcc) return;
     setBusy(true);
     try {
-      await supabase.from('drive_accounts').delete().eq('id', confirmRemoveAcc.id);
+      if (supabase && userId && userId !== 'local') {
+        await supabase.from('drive_accounts').delete().eq('id', confirmRemoveAcc.id);
+        await supabase.from('tracks').delete().eq('drive_account_id', confirmRemoveAcc.id);
+      }
+      await deleteLocalAccount(confirmRemoveAcc.id);
       setStatus(`Disconnected ${confirmRemoveAcc.label}`);
       setConfirmRemoveAcc(null);
       await loadAccounts();
+      onLocalLibraryChanged();
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Failed to disconnect drive');
     } finally {
@@ -174,13 +255,39 @@ export default function ConsolePage({
     }
   }
 
-  async function handleSyncAll() {
-    if (!userId) return;
+  async function handleSyncSingleDrive(acc: DriveAccount) {
     setBusy(true);
     setErrorMsg('');
     try {
-      await syncAllDrives(userId, accounts, setStatus);
+      if (acc.provider === 'mega') {
+        await syncMegaAccount(acc, setStatus);
+      } else {
+        await syncAllDrives(userId || 'local', [acc], setStatus);
+      }
       await loadAccounts();
+      onLocalLibraryChanged();
+      setStatus(`Synced ${acc.label} successfully.`);
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : `Failed to sync ${acc.label}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSyncAll() {
+    setBusy(true);
+    setErrorMsg('');
+    try {
+      for (const acc of accounts) {
+        if (acc.provider === 'mega') {
+          await syncMegaAccount(acc, setStatus);
+        } else {
+          await syncAllDrives(userId || 'local', [acc], setStatus);
+        }
+      }
+      await loadAccounts();
+      onLocalLibraryChanged();
+      setStatus('All cloud drives synced successfully.');
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Sync failed');
     } finally {
@@ -189,12 +296,18 @@ export default function ConsolePage({
   }
 
   async function handleUploadFromSD() {
-    if (!userId) return;
     setBusy(true);
     setErrorMsg('');
     try {
-      await uploadLocalFolderToDrives(userId, accounts, setStatus);
+      const writableAccounts = accounts.filter(
+        (a) => a.provider !== 'mega' || a.extra_config?.megaType === 'account'
+      );
+      if (writableAccounts.length === 0) {
+        throw new Error('Link at least one Google Drive or writable MEGA account with available quota.');
+      }
+      await uploadLocalFolderToDrives(userId || 'local', writableAccounts, setStatus);
       await loadAccounts();
+      onLocalLibraryChanged();
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Upload failed');
     } finally {
@@ -270,18 +383,36 @@ export default function ConsolePage({
           <span className="text-zinc-100 whitespace-nowrap shrink-0">Storage Pool</span>
         </nav>
 
-        <button
-          type="button"
-          onClick={() => {
-            setNewDriveLabel(`Drive ${accounts.length + 1}`);
-            setShowAddDriveModal(true);
-          }}
-          disabled={busy || !cloudReady}
-          className="flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-500 text-zinc-950 text-xs font-semibold hover:bg-emerald-400 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          Add Google Drive
-        </button>
+        {/* Cloud Provider Add Buttons */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              const googleCount = accounts.filter((a) => a.provider !== 'mega').length;
+              setNewGoogleLabel(`Drive ${googleCount + 1}`);
+              setShowAddGoogleModal(true);
+            }}
+            disabled={busy}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-zinc-900 border border-zinc-800 hover:bg-zinc-800 text-zinc-200 text-xs font-semibold disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <HardDrive className="w-3.5 h-3.5 text-emerald-400" />
+            Add Google Drive
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const megaCount = accounts.filter((a) => a.provider === 'mega').length;
+              setMegaLabel(`MEGA ${megaCount + 1}`);
+              setShowAddMegaModal(true);
+            }}
+            disabled={busy}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Cloud className="w-3.5 h-3.5" />
+            Add MEGA.nz
+          </button>
+        </div>
       </header>
 
       <main className="p-6 max-w-5xl mx-auto space-y-8">
@@ -301,65 +432,63 @@ export default function ConsolePage({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h1 className="text-lg font-semibold text-zinc-100">
-                  Cloud Multi-Drive Setup Required
+                  Cloud Storage Pool (Google Drive + MEGA)
                 </h1>
                 <p className="text-sm text-zinc-400 mt-1">
-                  Configure your Supabase and Google OAuth environment variables to link multiple Google Drive accounts. Local folder playback works immediately below.
+                  Connect multiple Google Drives or MEGA accounts / shared folder links. MEGA accounts and folders work right now directly in your browser without requiring Google Cloud OAuth credentials.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => localFolderInputRef.current?.click()}
-                disabled={busy}
-                className="flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-500 text-zinc-950 text-xs font-semibold hover:bg-emerald-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <FolderOpen className="w-4 h-4" />
-                Index Local MUSIC Folder
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowAddMegaModal(true)}
+                  disabled={busy}
+                  className="flex items-center gap-2 px-4 py-2 rounded-lg bg-rose-600 text-white text-xs font-semibold hover:bg-rose-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Cloud className="w-4 h-4" />
+                  Connect MEGA.nz
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
               <div className="p-4 rounded-lg bg-zinc-950 border border-zinc-800/80 space-y-1.5">
                 <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-                  1. Apply SQL Schema
+                  <CheckCircle2 className="w-4 h-4 text-rose-500 shrink-0" />
+                  MEGA Support
                 </div>
                 <p className="text-xs text-zinc-400 leading-relaxed">
-                  Run <code className="font-mono text-zinc-300">supabase/schema.sql</code> in your Supabase SQL Editor to create tables and RLS policies.
+                  Add 20GB free MEGA accounts or paste public folder links. Files stream and decrypt client-side automatically.
                 </p>
               </div>
               <div className="p-4 rounded-lg bg-zinc-950 border border-zinc-800/80 space-y-1.5">
                 <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
                   <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-                  2. Deploy Edge Functions
+                  Google Drive Pool
                 </div>
                 <p className="text-xs text-zinc-400 leading-relaxed">
-                  Deploy <code className="font-mono text-zinc-300">drive-oauth</code> and{' '}
-                  <code className="font-mono text-zinc-300">get-drive-token</code> with Google OAuth secrets.
+                  Link multiple Google Drives through OAuth. Storage quotas merge into one pool with auto-overflow.
                 </p>
               </div>
               <div className="p-4 rounded-lg bg-zinc-950 border border-zinc-800/80 space-y-1.5">
                 <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
                   <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-                  3. Add GitHub Secrets
+                  Unified Library
                 </div>
                 <p className="text-xs text-zinc-400 leading-relaxed">
-                  Add <code className="font-mono text-zinc-300">VITE_SUPABASE_URL</code>,{' '}
-                  <code className="font-mono text-zinc-300">VITE_SUPABASE_ANON_KEY</code>,{' '}
-                  <code className="font-mono text-zinc-300">VITE_GOOGLE_CLIENT_ID</code>, and{' '}
-                  <code className="font-mono text-zinc-300">VITE_ADMIN_UID</code> in GitHub Settings → Secrets → Actions.
+                  Folder collections (ENGLISH, BANGLA, etc.) merge across all connected drives automatically.
                 </p>
               </div>
             </div>
           </section>
         )}
 
-        {/* Local Folder Indexer section (always usable) */}
+        {/* Local Folder Indexer section */}
         <section className="rounded-xl bg-zinc-900/50 border border-zinc-800 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <h2 className="text-sm font-semibold text-zinc-100">Local Folder Library</h2>
             <p className="text-xs text-zinc-400 mt-1 tabular-nums">
-              {localTrackCount} local track{localTrackCount === 1 ? '' : 's'} indexed in browser storage. Subfolders (e.g. ENGLISH, BANGLA, HINDI) merge automatically into collections.
+              {localTrackCount} local track{localTrackCount === 1 ? '' : 's'} indexed in browser storage. Subfolders merge automatically into collections.
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -394,122 +523,180 @@ export default function ConsolePage({
           </div>
         </section>
 
-        {/* Cloud Drive Pool Management */}
-        {cloudReady && (
-          <section className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div>
-                <h1 className="text-xl font-semibold text-zinc-100">Connected Google Drives</h1>
-                <p className="text-xs text-zinc-400 mt-0.5 font-mono tabular-nums">
-                  {accounts.length} account{accounts.length === 1 ? '' : 's'} · {fmtGB(totalUsed)} / {fmtGB(totalLimit)} pooled
-                </p>
-              </div>
-
-              <div className="flex flex-wrap gap-2.5">
-                <button
-                  type="button"
-                  onClick={handleSyncAll}
-                  disabled={busy || accounts.length === 0}
-                  className="flex items-center gap-2 px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-100 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
-                  Sync All Drives Now
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleUploadFromSD}
-                  disabled={busy || accounts.length === 0}
-                  className="flex items-center gap-2 px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-100 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <UploadCloud className="w-3.5 h-3.5" />
-                  Upload SD Card Folder (Auto-Overflow)
-                </button>
-              </div>
+        {/* Cloud Storage Pool Management */}
+        <section className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h1 className="text-xl font-semibold text-zinc-100">Connected Cloud Drives</h1>
+              <p className="text-xs text-zinc-400 mt-0.5 font-mono tabular-nums">
+                {accounts.length} account{accounts.length === 1 ? '' : 's'} · {fmtGB(totalUsed)} / {fmtGB(totalLimit)} pooled
+              </p>
             </div>
 
-            <div className="space-y-3">
-              {accounts.map((acc) => {
-                const pct = Math.min(
-                  100,
-                  Math.round(
-                    (Number(acc.storage_used_bytes) /
-                      Math.max(1, Number(acc.storage_limit_bytes))) *
-                      100
-                  )
-                );
-                return (
-                  <div
-                    key={acc.id}
-                    className="p-4 rounded-xl bg-zinc-900/60 border border-zinc-800"
-                  >
-                    <div className="flex items-start justify-between gap-4">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-10 h-10 rounded-lg bg-zinc-950 border border-zinc-800 flex items-center justify-center shrink-0">
+            <div className="flex flex-wrap gap-2.5">
+              <button
+                type="button"
+                onClick={handleSyncAll}
+                disabled={busy || accounts.length === 0}
+                className="flex items-center gap-2 px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-100 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+                Sync All Drives Now
+              </button>
+
+              <button
+                type="button"
+                onClick={handleUploadFromSD}
+                disabled={
+                  busy ||
+                  accounts.filter(
+                    (a) => a.provider !== 'mega' || a.extra_config?.megaType === 'account'
+                  ).length === 0
+                }
+                className="flex items-center gap-2 px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-100 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <UploadCloud className="w-3.5 h-3.5" />
+                Upload SD Card Folder (Auto-Overflow)
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            {accounts.map((acc) => {
+              const isMega = acc.provider === 'mega';
+              const pct = Math.min(
+                100,
+                Math.round(
+                  (Number(acc.storage_used_bytes) /
+                    Math.max(1, Number(acc.storage_limit_bytes))) *
+                    100
+                )
+              );
+              return (
+                <div
+                  key={acc.id}
+                  className="p-4 rounded-xl bg-zinc-900/60 border border-zinc-800"
+                >
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div
+                        className={`w-10 h-10 rounded-lg border flex items-center justify-center shrink-0 ${
+                          isMega
+                            ? 'bg-rose-950/40 border-rose-900/60'
+                            : 'bg-zinc-950 border-zinc-800'
+                        }`}
+                      >
+                        {isMega ? (
+                          <Cloud className="w-5 h-5 text-rose-400" />
+                        ) : (
                           <HardDrive className="w-5 h-5 text-emerald-400" />
-                        </div>
-                        <div className="min-w-0">
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
                           <h2 className="text-sm font-semibold text-zinc-100 truncate">
                             {acc.label}
                           </h2>
-                          <p className="text-xs text-zinc-400 truncate">
-                            {acc.google_email} · Root{' '}
-                            <span className="font-mono text-zinc-300">{acc.root_folder_id}</span>
-                          </p>
+                          <span
+                            className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded uppercase tracking-wide ${
+                              isMega
+                                ? 'bg-rose-950/60 border border-rose-900/50 text-rose-400'
+                                : 'bg-emerald-950/60 border border-emerald-900/50 text-emerald-400'
+                            }`}
+                          >
+                            {isMega ? 'MEGA.nz' : 'Google Drive'}
+                          </span>
                         </div>
+                        <p className="text-xs text-zinc-400 truncate mt-0.5">
+                          {isMega
+                            ? acc.extra_config?.megaType === 'folder'
+                              ? 'Public / Shared Folder Link'
+                              : acc.google_email.replace(/^mega:/, '')
+                            : `${acc.google_email} · Root ${acc.root_folder_id}`}
+                        </p>
                       </div>
+                    </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleSyncSingleDrive(acc)}
+                        disabled={busy}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+                        Sync
+                      </button>
+
+                      {!isMega && (
                         <button
                           type="button"
                           onClick={() => openFolderSelector(acc)}
                           className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 transition-colors whitespace-nowrap cursor-pointer"
                         >
                           <FolderOpen className="w-3.5 h-3.5" />
-                          Pick MUSIC Folder
+                          Pick Folder
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmRemoveAcc(acc)}
-                          aria-label={`Disconnect ${acc.label}`}
-                          className="p-2 rounded-lg bg-zinc-800 hover:bg-red-950/70 text-zinc-400 hover:text-red-300 transition-colors cursor-pointer"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
+                      )}
 
-                    <div className="mt-4">
-                      <div className="flex justify-between text-xs text-zinc-400 mb-1.5 font-mono tabular-nums">
-                        <span>{fmtGB(acc.storage_used_bytes)} used</span>
-                        <span>
-                          {fmtGB(acc.storage_limit_bytes)} total ({pct}%)
-                        </span>
-                      </div>
-                      <div className="h-1.5 bg-zinc-800 rounded-full overflow-hidden">
-                        <div
-                          className="h-full bg-emerald-500 transition-all"
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRemoveAcc(acc)}
+                        aria-label={`Disconnect ${acc.label}`}
+                        className="p-2 rounded-lg bg-zinc-800 hover:bg-red-950/70 text-zinc-400 hover:text-red-300 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
                     </div>
                   </div>
-                );
-              })}
 
-              {accounts.length === 0 && (
-                <div className="text-center py-12 px-4 text-sm text-zinc-400 border border-dashed border-zinc-800 rounded-xl">
-                  No Google Drive accounts linked yet. Select{' '}
-                  <span className="text-zinc-200 font-medium">Add Google Drive</span> above to pool storage across accounts.
+                  <div className="mt-4">
+                    <div className="flex justify-between text-xs text-zinc-400 mb-1.5 font-mono tabular-nums">
+                      <span>{fmtGB(acc.storage_used_bytes)} used</span>
+                      <span>
+                        {fmtGB(acc.storage_limit_bytes)} total ({pct}%)
+                      </span>
+                    </div>
+                    <div className="h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full transition-all ${
+                          isMega ? 'bg-rose-500' : 'bg-emerald-500'
+                        }`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
                 </div>
-              )}
-            </div>
-          </section>
-        )}
+              );
+            })}
+
+            {accounts.length === 0 && (
+              <div className="text-center py-12 px-4 text-sm text-zinc-400 border border-dashed border-zinc-800 rounded-xl space-y-3">
+                <p>No cloud drives connected yet.</p>
+                <div className="flex items-center justify-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddMegaModal(true)}
+                    className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white transition-colors cursor-pointer"
+                  >
+                    Add MEGA.nz Drive / Link
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddGoogleModal(true)}
+                    className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-zinc-200 transition-colors cursor-pointer"
+                  >
+                    Add Google Drive
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
       </main>
 
       {/* Add Google Drive Label Modal */}
-      {showAddDriveModal && (
+      {showAddGoogleModal && (
         <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
           <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-6 w-full max-w-sm space-y-4">
             <div>
@@ -520,8 +707,8 @@ export default function ConsolePage({
             </div>
             <input
               type="text"
-              value={newDriveLabel}
-              onChange={(e) => setNewDriveLabel(e.target.value)}
+              value={newGoogleLabel}
+              onChange={(e) => setNewGoogleLabel(e.target.value)}
               placeholder="e.g. Drive 1, Archive FLAC"
               autoFocus
               className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 focus:outline-none focus:border-emerald-500"
@@ -529,20 +716,145 @@ export default function ConsolePage({
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => setShowAddDriveModal(false)}
+                onClick={() => setShowAddGoogleModal(false)}
                 className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-300 cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={startDriveOAuth}
+                onClick={startGoogleDriveOAuth}
                 className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-xs font-semibold text-zinc-950 cursor-pointer"
               >
                 Continue to Google
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Add MEGA.nz Modal */}
+      {showAddMegaModal && (
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <form
+            onSubmit={handleConnectMega}
+            className="bg-zinc-900 border border-zinc-800 rounded-xl p-6 w-full max-w-md space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-rose-950/60 border border-rose-900/60 flex items-center justify-center shrink-0">
+                  <Cloud className="w-4 h-4 text-rose-400" />
+                </div>
+                <div>
+                  <h3 className="text-base font-semibold text-zinc-100">Add MEGA.nz Storage</h3>
+                  <p className="text-xs text-zinc-400">Connect account or paste shared folder link</p>
+                </div>
+              </div>
+            </div>
+
+            {/* Segmented control */}
+            <div className="flex items-center gap-1 p-1 bg-zinc-950 border border-zinc-800 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setMegaTab('account')}
+                className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                  megaTab === 'account'
+                    ? 'bg-zinc-800 text-zinc-100 shadow-sm'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                MEGA Account (20GB-50GB)
+              </button>
+              <button
+                type="button"
+                onClick={() => setMegaTab('folder')}
+                className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                  megaTab === 'folder'
+                    ? 'bg-zinc-800 text-zinc-100 shadow-sm'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Shared Folder Link
+              </button>
+            </div>
+
+            {megaTab === 'account' ? (
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-medium text-zinc-400 mb-1">MEGA Email</label>
+                  <input
+                    type="email"
+                    required
+                    value={megaEmail}
+                    onChange={(e) => setMegaEmail(e.target.value)}
+                    placeholder="user@example.com"
+                    className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 focus:outline-none focus:border-rose-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-zinc-400 mb-1">MEGA Password</label>
+                  <input
+                    type="password"
+                    required
+                    value={megaPassword}
+                    onChange={(e) => setMegaPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 focus:outline-none focus:border-rose-500"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-medium text-zinc-400 mb-1">
+                    MEGA Shared Folder URL
+                  </label>
+                  <div className="relative">
+                    <LinkIcon className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="url"
+                      required
+                      value={megaFolderUrl}
+                      onChange={(e) => setMegaFolderUrl(e.target.value)}
+                      placeholder="https://mega.nz/folder/xxxx#yyyy"
+                      className="w-full pl-9 pr-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 focus:outline-none focus:border-rose-500"
+                    />
+                  </div>
+                  <p className="text-[11px] text-zinc-500 mt-1">
+                    All audio files and collection subfolders inside this link will be automatically indexed.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-medium text-zinc-400 mb-1">Drive Label (Optional)</label>
+              <input
+                type="text"
+                value={megaLabel}
+                onChange={(e) => setMegaLabel(e.target.value)}
+                placeholder="e.g. Mega 20GB, Rock Collection"
+                className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 focus:outline-none focus:border-rose-500"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowAddMegaModal(false)}
+                className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-300 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white disabled:opacity-50 cursor-pointer"
+              >
+                {busy ? 'Connecting...' : 'Connect to Harmony'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 
@@ -553,7 +865,7 @@ export default function ConsolePage({
             <div>
               <h3 className="text-base font-semibold text-zinc-100">Disconnect Drive</h3>
               <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
-                Remove <strong className="text-zinc-200">{confirmRemoveAcc.label}</strong> ({confirmRemoveAcc.google_email}) and clear its indexed tracks from Harmony? Files in Google Drive will not be deleted.
+                Remove <strong className="text-zinc-200">{confirmRemoveAcc.label}</strong> and clear its indexed tracks from Harmony? Remote files will remain intact in cloud storage.
               </p>
             </div>
             <div className="flex items-center justify-end gap-2">

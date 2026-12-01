@@ -1,11 +1,22 @@
+export type StorageProvider = 'google' | 'mega';
+
+export interface MegaExtraConfig {
+  megaType: 'account' | 'folder';
+  folderUrl?: string;
+  sessionJson?: unknown;
+  email?: string;
+}
+
 export interface DriveAccount {
   id: string;
   user_id: string;
+  provider?: StorageProvider;
   label: string;
   google_email: string;
   root_folder_id: string;
   storage_used_bytes: number;
   storage_limit_bytes: number;
+  extra_config?: MegaExtraConfig;
   created_at?: string;
 }
 
@@ -14,6 +25,7 @@ export interface Track {
   user_id: string;
   drive_account_id: string;
   drive_file_id: string;
+  provider?: StorageProvider;
   collection: string;
   subpath: string;
   file_name: string;
@@ -27,8 +39,9 @@ export interface Track {
   cover_data_url?: string | null;
   modified_time?: string | null;
   created_at?: string;
-  source?: 'drive' | 'local';
+  source?: 'drive' | 'local' | 'mega';
   localBlob?: Blob;
+  megaUrl?: string;
 }
 
 export interface PlaybackState {
