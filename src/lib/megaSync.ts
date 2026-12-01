@@ -1,8 +1,11 @@
+import { ensureCryptoSubtle, safeRandomUUID } from './cryptoPolyfill';
 import { Storage, File as MegaFile } from 'megajs';
 import { supabase } from './supabase';
 import { saveLocalTracks, getLocalAccounts, saveLocalAccount } from './localStore';
 import { extractMetadataFromBlob, AUDIO_EXTS } from './driveSync';
 import type { DriveAccount, Track } from '../types';
+
+ensureCryptoSubtle();
 
 // In-memory cache for active Storage and Folder instances
 const activeStorages = new Map<string, Storage>();
@@ -10,6 +13,7 @@ const activeFolders = new Map<string, MegaFile>();
 const trackBlobCache = new Map<string, Blob>();
 
 export async function getOrRestoreStorage(account: DriveAccount): Promise<Storage> {
+  ensureCryptoSubtle();
   const existing = activeStorages.get(account.id);
   if (existing) return existing;
 
@@ -38,7 +42,7 @@ export async function loginMegaAccount(
   }));
 
   const sessionJson = storage.toJSON();
-  const id = crypto.randomUUID();
+  const id = safeRandomUUID();
 
   const account: DriveAccount = {
     id,
@@ -102,7 +106,7 @@ export async function addMegaFolderLink(
   }
   sumFiles(folder);
 
-  const id = crypto.randomUUID();
+  const id = safeRandomUUID();
   const account: DriveAccount = {
     id,
     user_id: userId || 'local',
