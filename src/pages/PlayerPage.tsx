@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  Download,
   Folder,
   FolderOpen,
   HardDrive,
+  Loader2,
   LogOut,
   MonitorSmartphone,
   Music,
@@ -83,6 +85,7 @@ export default function PlayerPage({
   const [showDevices, setShowDevices] = useState(false);
   const [editingDeviceName, setEditingDeviceName] = useState(false);
   const [deviceNameDraft, setDeviceNameDraft] = useState(myDevice.name);
+  const [downloadingIds, setDownloadingIds] = useState<Record<string, boolean>>({});
 
   const channelRef = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null);
   const localBroadcastRef = useRef<BroadcastChannel | null>(null);
@@ -551,6 +554,22 @@ export default function PlayerPage({
     }
   }
 
+  async function handleDownloadTrack(track: Track) {
+    if (downloadingIds[track.id]) return;
+    setDownloadingIds((prev) => ({ ...prev, [track.id]: true }));
+    try {
+      await audioEngine.downloadTrack(track, setStatusMsg);
+    } catch (e) {
+      setStatusMsg(e instanceof Error ? e.message : 'Download failed');
+    } finally {
+      setDownloadingIds((prev) => {
+        const next = { ...prev };
+        delete next[track.id];
+        return next;
+      });
+    }
+  }
+
   const displayTrack = isLocalActive
     ? playerState.currentTrack
     : tracks.find((t) => t.id === remoteState?.current_track_id) || playerState.currentTrack;
@@ -743,30 +762,49 @@ export default function PlayerPage({
               <div className="divide-y divide-zinc-900/80">
                 {filteredTracks.map((t) => {
                   const active = displayTrack?.id === t.id;
+                  const isDownloading = Boolean(downloadingIds[t.id]);
                   return (
-                    <button
+                    <div
                       key={t.id}
-                      type="button"
-                      onClick={() => playTrack(t)}
-                      className={`w-full flex items-center gap-3.5 px-3 py-2.5 rounded-lg text-left transition-colors cursor-pointer ${
+                      className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg transition-colors ${
                         active
                           ? 'bg-zinc-900 text-emerald-400'
                           : 'hover:bg-zinc-900/60 text-zinc-100'
                       }`}
                     >
-                      <AlbumArt src={t.cover_data_url} alt={t.title} sizeClass="w-10 h-10" />
-                      <div className="min-w-0 flex-1">
-                        <p className="text-sm font-medium truncate">{t.title}</p>
-                        <p className="text-xs text-zinc-400 truncate">
-                          {t.artist} · {t.collection}
-                          {t.album && t.album !== 'Unknown Album' ? ` · ${t.album}` : ''}
-                          {t.provider === 'mega' ? ' · MEGA' : t.source === 'local' ? ' · Local' : ' · Google Drive'}
-                        </p>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => playTrack(t)}
+                        className="flex items-center gap-3.5 min-w-0 flex-1 text-left cursor-pointer py-0.5"
+                      >
+                        <AlbumArt src={t.cover_data_url} alt={t.title} sizeClass="w-10 h-10" />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-medium truncate">{t.title}</p>
+                          <p className="text-xs text-zinc-400 truncate">
+                            {t.artist} · {t.collection}
+                            {t.album && t.album !== 'Unknown Album' ? ` · ${t.album}` : ''}
+                            {t.provider === 'mega' ? ' · MEGA' : t.source === 'local' ? ' · Local' : ' · Google Drive'}
+                          </p>
+                        </div>
+                      </button>
                       <span className="text-xs font-mono tabular-nums text-zinc-500 shrink-0">
                         {fmtTime(t.duration_sec)}
                       </span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadTrack(t)}
+                        disabled={isDownloading}
+                        title={`Download ${t.file_name}`}
+                        aria-label={`Download ${t.title || t.file_name}`}
+                        className="p-1.5 rounded-md text-zinc-400 hover:text-emerald-400 hover:bg-zinc-800/80 disabled:opacity-60 transition-colors shrink-0 cursor-pointer"
+                      >
+                        {isDownloading ? (
+                          <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
+                        ) : (
+                          <Download className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
                   );
                 })}
               </div>

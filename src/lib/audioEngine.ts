@@ -350,6 +350,42 @@ class HarmonyAudioEngine {
     this.audio.volume = Math.max(0, Math.min(1, vol));
     this.emit();
   }
+
+  async downloadTrack(
+    track: Track,
+    onStatus?: (msg: string | null) => void
+  ): Promise<void> {
+    let blob: Blob;
+
+    if (track.source === 'local' && track.localBlob) {
+      blob = track.localBlob;
+    } else if (track.provider === 'mega' || track.source === 'mega') {
+      blob = await getMegaTrackBlob(track, onStatus);
+    } else {
+      onStatus?.(`Downloading ${track.title || track.file_name}...`);
+      const tokens = await fetchDriveTokens(track.drive_account_id);
+      const token = tokens[track.drive_account_id];
+      if (!token) throw new Error('Could not authorize Google Drive token');
+
+      const res = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${track.drive_file_id}?alt=media`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!res.ok) throw new Error(`Drive download failed (${res.status})`);
+      blob = await res.blob();
+      onStatus?.(null);
+    }
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = track.file_name || `${track.title || 'track'}.mp3`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
 }
 
 export const audioEngine = new HarmonyAudioEngine();
