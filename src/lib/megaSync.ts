@@ -19,18 +19,63 @@ const trackBlobCache = new Map<string, Blob>();
 export async function getOrRestoreStorage(account: DriveAccount): Promise<Storage> {
   ensureCryptoSubtle();
   const existing = activeStorages.get(account.id);
-  if (existing) return existing;
+  if (existing && existing.root) {
+    (existing as any).status = 'ready';
+    return existing;
+  }
 
   const sessionJson = account.extra_config?.sessionJson;
   if (!sessionJson) {
     throw new Error('No saved Mega session found for this account.');
   }
 
-  // Restore session from JSON
-  const storage = Storage.fromJSON(sessionJson as any);
-  await storage.ready;
-  activeStorages.set(account.id, storage);
-  return storage;
+  try {
+    // Restore session from cloned JSON so megajs never mutates stored config
+    const clonedSession = JSON.parse(JSON.stringify(sessionJson));
+    const storage = Storage.fromJSON(clonedSession);
+    await storage.ready;
+
+    // Storage.fromJSON sets autoload: false, so storage.root is undefined until reload() runs
+    if (!storage.root) {
+      await storage.reload(true);
+    }
+
+    if (!storage.root && Array.isArray((storage as any).mounts) && (storage as any).mounts.length > 0) {
+      storage.root = (storage as any).mounts[0];
+    }
+
+    if (!storage.root) {
+      throw new Error('MEGA directory tree is empty or unavailable. Please reconnect your account.');
+    }
+
+    (storage as any).status = 'ready';
+    activeStorages.set(account.id, storage);
+    return storage;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('ESID') || msg.includes('-15')) {
+      throw new Error('MEGA session expired. Please disconnect and re-connect your MEGA account.');
+    }
+    throw err;
+  }
+}
+
+async function loadSharedMegaFolder(
+  accountId: string,
+  url: string,
+  forceReload = false
+): Promise<MegaFile> {
+  if (!forceReload) {
+    const cached = activeFolders.get(accountId);
+    if (cached && Array.isArray(cached.children)) {
+      return cached;
+    }
+  }
+  const folder = MegaFile.fromURL(url);
+  const loaded = await folder.loadAttributes();
+  const resolved = (loaded as MegaFile) || folder;
+  activeFolders.set(accountId, resolved);
+  return resolved;
 }
 
 export async function loginMegaAccount(
@@ -97,18 +142,18 @@ export async function addMegaFolderLink(
   }
 
   const folder = MegaFile.fromURL(trimmedUrl);
-  await folder.loadAttributes();
+  const loaded = await folder.loadAttributes();
+  const resolvedFolder = (loaded as MegaFile) || folder;
 
   let totalBytes = 0;
-  function sumFiles(f: MegaFile) {
-    if (f.children) {
-      for (const child of f.children) {
-        if (!child.directory) totalBytes += Number(child.size || 0);
-        else sumFiles(child);
-      }
+  function sumFiles(f?: MegaFile | null) {
+    if (!f?.children) return;
+    for (const child of f.children) {
+      if (!child.directory) totalBytes += Number(child.size || 0);
+      else sumFiles(child);
     }
   }
-  sumFiles(folder);
+  sumFiles(resolvedFolder);
 
   const id = safeRandomUUID();
   const account: DriveAccount = {
@@ -128,7 +173,7 @@ export async function addMegaFolderLink(
     created_at: new Date().toISOString(),
   };
 
-  activeFolders.set(id, folder);
+  activeFolders.set(id, resolvedFolder);
 
   if (supabase && userId && userId !== 'local') {
     await supabase.from('drive_accounts').upsert({
@@ -169,6 +214,7 @@ async function extractMegaFileMetadata(file: MegaFile) {
 }
 
 function findMegaFolderNode(rootNode: any, targetId?: string, folderUrl?: string): any {
+  if (!rootNode) return null;
   if (!targetId || targetId === 'root' || (folderUrl && targetId === folderUrl)) {
     return rootNode;
   }
@@ -200,15 +246,7 @@ export async function listMegaFolders(
     if (!url || !url.includes('mega.')) {
       throw new Error('Missing MEGA shared folder link');
     }
-    let folder = activeFolders.get(account.id);
-    if (!folder) {
-      folder = MegaFile.fromURL(url);
-      await folder.loadAttributes();
-      activeFolders.set(account.id, folder);
-    } else {
-      await folder.loadAttributes();
-    }
-    rootNode = folder;
+    rootNode = await loadSharedMegaFolder(account.id, url, false);
   } else {
     const storage = await getOrRestoreStorage(account);
     rootNode = storage.root;
@@ -238,23 +276,15 @@ export async function syncMegaAccount(
     const url = account.extra_config?.folderUrl || account.root_folder_id;
     if (!url || !url.includes('mega.')) throw new Error('Missing Mega folder link');
 
-    let folder = activeFolders.get(account.id);
-    if (!folder) {
-      folder = MegaFile.fromURL(url);
-      await folder.loadAttributes();
-      activeFolders.set(account.id, folder);
-    } else {
-      await folder.loadAttributes();
-    }
-
-    const targetRoot: MegaFile = findMegaFolderNode(folder, account.root_folder_id, url);
-    const rootCollectionLabel = (targetRoot.name || folder.name || 'MEGA').trim().toUpperCase();
+    const folder = await loadSharedMegaFolder(account.id, url, true);
+    const targetRoot: MegaFile = findMegaFolderNode(folder, account.root_folder_id, url) || folder;
+    const rootCollectionLabel = (targetRoot?.name || folder?.name || 'MEGA').trim().toUpperCase();
 
     // Traverse directory structure from picked root
     const audioItems: Array<{ file: MegaFile; collection: string; subpath: string }> = [];
 
-    function walkMegaFolder(node: MegaFile, currentCollection: string, currentSubpath = '') {
-      if (!node.children) return;
+    function walkMegaFolder(node: MegaFile | null | undefined, currentCollection: string, currentSubpath = '') {
+      if (!node?.children) return;
       for (const child of node.children) {
         const childName = child.name || '';
         if (child.directory) {
@@ -321,7 +351,10 @@ export async function syncMegaAccount(
       await saveLocalAccount(account);
     }
 
-    const targetRoot = findMegaFolderNode(storage.root, account.root_folder_id);
+    const targetRoot = findMegaFolderNode(storage.root, account.root_folder_id) || storage.root;
+    if (!targetRoot) {
+      throw new Error('Could not locate root directory in MEGA storage.');
+    }
     const defaultCollection =
       targetRoot !== storage.root && targetRoot.name
         ? targetRoot.name.trim().toUpperCase()
@@ -330,7 +363,7 @@ export async function syncMegaAccount(
     const audioItems: Array<{ file: any; collection: string; subpath: string }> = [];
 
     function walkStorage(node: any, colName: string, subpath = '') {
-      if (!node.children) return;
+      if (!node?.children) return;
       for (const child of node.children) {
         if (child.directory) {
           const nextCol = colName === 'ROOT' ? child.name.trim().toUpperCase() : colName;
@@ -448,15 +481,10 @@ export async function getMegaTrackBlob(
 
   if (account.extra_config?.megaType === 'folder') {
     const folderUrl = account.extra_config?.folderUrl || account.root_folder_id;
-    let folder = activeFolders.get(account.id);
-    if (!folder) {
-      folder = MegaFile.fromURL(folderUrl!);
-      await folder.loadAttributes();
-      activeFolders.set(account.id, folder);
-    }
+    const folder = await loadSharedMegaFolder(account.id, folderUrl!, false);
 
-    function findInFolder(node: MegaFile): MegaFile | null {
-      if (!node.children) return null;
+    function findInFolder(node: MegaFile | null | undefined): MegaFile | null {
+      if (!node?.children) return null;
       for (const child of node.children) {
         if (!child.directory) {
           const fid = child.nodeId || child.downloadId || `${track.collection}-${child.name}`;
@@ -505,6 +533,9 @@ export async function uploadTrackToMega(
   const storage = await getOrRestoreStorage(account);
   const targetCol = collectionName.trim().toUpperCase() || 'MUSIC';
   const baseFolder = findMegaFolderNode(storage.root, account.root_folder_id) || storage.root;
+  if (!baseFolder) {
+    throw new Error('Could not locate destination folder in MEGA.');
+  }
 
   let targetFolder = (baseFolder.children || []).find(
     (c: any) => c.directory && (c.name || '').trim().toUpperCase() === targetCol
