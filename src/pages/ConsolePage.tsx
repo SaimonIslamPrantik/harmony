@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
+  ChevronRight,
   Cloud,
   FolderOpen,
   HardDrive,
@@ -27,12 +28,14 @@ import {
   clearLocalTracks,
   getLocalTracks,
   getLocalAccounts,
+  saveLocalAccount,
   deleteLocalAccount,
 } from '../lib/localStore';
 import {
   loginMegaAccount,
   addMegaFolderLink,
   syncMegaAccount,
+  listMegaFolders,
 } from '../lib/megaSync';
 import type { DriveAccount } from '../types';
 
@@ -53,6 +56,8 @@ export default function ConsolePage({
   const [busy, setBusy] = useState(false);
   const [folderPickerFor, setFolderPickerFor] = useState<DriveAccount | null>(null);
   const [driveFolders, setDriveFolders] = useState<Array<{ id: string; name: string }>>([]);
+  const [folderBreadcrumbs, setFolderBreadcrumbs] = useState<Array<{ id: string; name: string }>>([]);
+  const [loadingFolders, setLoadingFolders] = useState(false);
 
   // Google Drive Modal
   const [showAddGoogleModal, setShowAddGoogleModal] = useState(false);
@@ -212,26 +217,89 @@ export default function ConsolePage({
     }
   }
 
+  async function loadFolderChildren(acc: DriveAccount, parentId: string) {
+    if (acc.provider === 'mega') {
+      return await listMegaFolders(acc, parentId);
+    }
+    return await listDriveTopFolders(acc.id, parentId);
+  }
+
   async function openFolderSelector(acc: DriveAccount) {
     setBusy(true);
+    setLoadingFolders(true);
     setErrorMsg('');
+    const rootLabel = acc.provider === 'mega' ? 'MEGA Root' : 'My Drive (Root)';
     try {
-      const folders = await listDriveTopFolders(acc.id, 'root');
+      const folders = await loadFolderChildren(acc, 'root');
       setDriveFolders(folders);
+      setFolderBreadcrumbs([{ id: 'root', name: rootLabel }]);
       setFolderPickerFor(acc);
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Error loading folders');
     } finally {
       setBusy(false);
+      setLoadingFolders(false);
+    }
+  }
+
+  async function browseIntoFolder(folder: { id: string; name: string }) {
+    if (!folderPickerFor) return;
+    setLoadingFolders(true);
+    setErrorMsg('');
+    try {
+      const folders = await loadFolderChildren(folderPickerFor, folder.id);
+      setDriveFolders(folders);
+      setFolderBreadcrumbs((prev) => [...prev, folder]);
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : 'Error loading subfolders');
+    } finally {
+      setLoadingFolders(false);
+    }
+  }
+
+  async function navigateBreadcrumb(index: number) {
+    if (!folderPickerFor) return;
+    const target = folderBreadcrumbs[index];
+    if (!target) return;
+    setLoadingFolders(true);
+    setErrorMsg('');
+    try {
+      const folders = await loadFolderChildren(folderPickerFor, target.id);
+      setDriveFolders(folders);
+      setFolderBreadcrumbs((prev) => prev.slice(0, index + 1));
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : 'Error loading folders');
+    } finally {
+      setLoadingFolders(false);
     }
   }
 
   async function setRootFolder(accId: string, folderId: string, folderName: string) {
-    if (supabase) {
-      await supabase.from('drive_accounts').update({ root_folder_id: folderId }).eq('id', accId);
+    const existingAcc = accounts.find((a) => a.id === accId);
+    const updatedExtra = {
+      ...(existingAcc?.extra_config || {}),
+      rootFolderName: folderName,
+    };
+
+    if (supabase && userId && userId !== 'local') {
+      const updatePayload: Record<string, unknown> = { root_folder_id: folderId };
+      if (existingAcc?.provider === 'mega') {
+        updatePayload.extra_config = updatedExtra;
+      }
+      await supabase.from('drive_accounts').update(updatePayload).eq('id', accId);
     }
+
+    if (existingAcc) {
+      await saveLocalAccount({
+        ...existingAcc,
+        root_folder_id: folderId,
+        extra_config: existingAcc.provider === 'mega' ? (updatedExtra as any) : existingAcc.extra_config,
+      });
+    }
+
     setFolderPickerFor(null);
-    setStatus(`Set MUSIC root folder to "${folderName}"`);
+    setFolderBreadcrumbs([]);
+    setStatus(`Set MUSIC root folder to "${folderName}". Click Sync to refresh tracks.`);
     await loadAccounts();
   }
 
@@ -609,9 +677,16 @@ export default function ConsolePage({
                         </div>
                         <p className="text-xs text-zinc-400 truncate mt-0.5">
                           {isMega
-                            ? acc.extra_config?.megaType === 'folder'
-                              ? 'Public / Shared Folder Link'
-                              : acc.google_email.replace(/^mega:/, '')
+                            ? `${
+                                acc.extra_config?.megaType === 'folder'
+                                  ? 'Shared Folder Link'
+                                  : acc.google_email.replace(/^mega:/, '')
+                              } · Root ${
+                                acc.extra_config?.rootFolderName ||
+                                (acc.root_folder_id && !acc.root_folder_id.startsWith('http')
+                                  ? acc.root_folder_id
+                                  : 'Root')
+                              }`
                             : `${acc.google_email} · Root ${acc.root_folder_id}`}
                         </p>
                       </div>
@@ -628,16 +703,15 @@ export default function ConsolePage({
                         Sync
                       </button>
 
-                      {!isMega && (
-                        <button
-                          type="button"
-                          onClick={() => openFolderSelector(acc)}
-                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 transition-colors whitespace-nowrap cursor-pointer"
-                        >
-                          <FolderOpen className="w-3.5 h-3.5" />
-                          Pick Folder
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => openFolderSelector(acc)}
+                        disabled={busy}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        Pick Folder
+                      </button>
 
                       <button
                         type="button"
@@ -895,33 +969,98 @@ export default function ConsolePage({
             <h3 className="text-base font-semibold text-zinc-100 mb-1">
               Select Root MUSIC Folder
             </h3>
-            <p className="text-xs text-zinc-400 mb-4">
+            <p className="text-xs text-zinc-400 mb-3">
               Choose the folder containing ENGLISH, BANGLA, HINDI, etc. on{' '}
               <span className="text-zinc-200">{folderPickerFor.label}</span>.
             </p>
-            <div className="space-y-1.5 max-h-64 overflow-y-auto">
-              <button
-                type="button"
-                onClick={() => setRootFolder(folderPickerFor.id, 'root', 'My Drive (Root)')}
-                className="w-full text-left px-3 py-2 rounded-lg bg-zinc-800/80 hover:bg-zinc-800 text-sm text-zinc-200 cursor-pointer"
-              >
-                My Drive (Root)
-              </button>
-              {driveFolders.map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => setRootFolder(folderPickerFor.id, f.id, f.name)}
-                  className="w-full flex items-center gap-2 text-left px-3 py-2 rounded-lg bg-zinc-800/80 hover:bg-zinc-800 text-sm text-zinc-200 cursor-pointer"
-                >
-                  <FolderOpen className="w-4 h-4 text-emerald-400 shrink-0" />
-                  <span className="truncate">{f.name}</span>
-                </button>
+
+            {/* Breadcrumbs */}
+            <div className="flex items-center flex-wrap gap-1 text-xs text-zinc-400 mb-3 pb-2 border-b border-zinc-800/80">
+              {folderBreadcrumbs.map((crumb, idx) => (
+                <div key={crumb.id} className="flex items-center gap-1">
+                  {idx > 0 && <ChevronRight className="w-3 h-3 text-zinc-600" />}
+                  <button
+                    type="button"
+                    onClick={() => navigateBreadcrumb(idx)}
+                    disabled={loadingFolders}
+                    className={`hover:text-zinc-100 transition-colors cursor-pointer ${
+                      idx === folderBreadcrumbs.length - 1
+                        ? 'text-zinc-100 font-medium'
+                        : 'text-zinc-400'
+                    }`}
+                  >
+                    {crumb.name}
+                  </button>
+                </div>
               ))}
+            </div>
+
+            <div className="space-y-1.5 max-h-64 overflow-y-auto">
+              {folderBreadcrumbs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const current = folderBreadcrumbs[folderBreadcrumbs.length - 1];
+                    setRootFolder(folderPickerFor.id, current.id, current.name);
+                  }}
+                  disabled={loadingFolders}
+                  className={`w-full text-left px-3 py-2 rounded-lg text-sm font-medium cursor-pointer border transition-colors ${
+                    folderPickerFor.provider === 'mega'
+                      ? 'bg-rose-950/40 border-rose-900/50 text-rose-200 hover:bg-rose-950/60'
+                      : 'bg-emerald-950/40 border-emerald-900/50 text-emerald-200 hover:bg-emerald-950/60'
+                  }`}
+                >
+                  Use "{folderBreadcrumbs[folderBreadcrumbs.length - 1].name}" as Root
+                </button>
+              )}
+
+              {loadingFolders ? (
+                <div className="py-6 text-center text-xs text-zinc-400">
+                  Loading folders...
+                </div>
+              ) : driveFolders.length === 0 ? (
+                <div className="py-4 text-center text-xs text-zinc-500">
+                  No subfolders inside this directory.
+                </div>
+              ) : (
+                driveFolders.map((f) => (
+                  <div
+                    key={f.id}
+                    className="flex items-center gap-1.5 rounded-lg bg-zinc-800/80 hover:bg-zinc-800 transition-colors pr-1.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setRootFolder(folderPickerFor.id, f.id, f.name)}
+                      className="flex-1 flex items-center gap-2 text-left px-3 py-2 text-sm text-zinc-200 cursor-pointer min-w-0"
+                    >
+                      <FolderOpen
+                        className={`w-4 h-4 shrink-0 ${
+                          folderPickerFor.provider === 'mega'
+                            ? 'text-rose-400'
+                            : 'text-emerald-400'
+                        }`}
+                      />
+                      <span className="truncate">{f.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => browseIntoFolder(f)}
+                      title={`Open ${f.name}`}
+                      aria-label={`Browse inside ${f.name}`}
+                      className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-700/70 transition-colors cursor-pointer shrink-0"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))
+              )}
             </div>
             <button
               type="button"
-              onClick={() => setFolderPickerFor(null)}
+              onClick={() => {
+                setFolderPickerFor(null);
+                setFolderBreadcrumbs([]);
+              }}
               className="mt-4 w-full py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-300 cursor-pointer"
             >
               Cancel

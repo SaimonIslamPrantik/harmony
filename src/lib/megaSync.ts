@@ -1,7 +1,11 @@
 import { ensureCryptoSubtle, safeRandomUUID } from './cryptoPolyfill';
 import { Storage, File as MegaFile } from 'megajs';
 import { supabase } from './supabase';
-import { saveLocalTracks, getLocalAccounts, saveLocalAccount } from './localStore';
+import {
+  replaceLocalTracksForAccount,
+  getLocalAccounts,
+  saveLocalAccount,
+} from './localStore';
 import { extractMetadataFromBlob, AUDIO_EXTS } from './driveSync';
 import type { DriveAccount, Track } from '../types';
 
@@ -113,12 +117,13 @@ export async function addMegaFolderLink(
     provider: 'mega',
     label: label?.trim() || `MEGA: ${folder.name || 'Shared Folder'}`,
     google_email: `mega:folder:${folder.downloadId || id.slice(0, 8)}`,
-    root_folder_id: trimmedUrl,
+    root_folder_id: 'root',
     storage_used_bytes: totalBytes,
     storage_limit_bytes: totalBytes > 0 ? totalBytes : 21474836480,
     extra_config: {
       megaType: 'folder',
       folderUrl: trimmedUrl,
+      rootFolderName: folder.name || 'Shared Folder Root',
     },
     created_at: new Date().toISOString(),
   };
@@ -163,16 +168,75 @@ async function extractMegaFileMetadata(file: MegaFile) {
   };
 }
 
+function findMegaFolderNode(rootNode: any, targetId?: string, folderUrl?: string): any {
+  if (!targetId || targetId === 'root' || (folderUrl && targetId === folderUrl)) {
+    return rootNode;
+  }
+  function search(node: any): any {
+    if (!node?.children) return null;
+    for (const child of node.children) {
+      if (child.directory) {
+        const cid = child.nodeId || child.downloadId || child.name;
+        if (cid === targetId) return child;
+        const found = search(child);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+  return search(rootNode) || rootNode;
+}
+
+export async function listMegaFolders(
+  account: DriveAccount,
+  parentId = 'root'
+): Promise<Array<{ id: string; name: string }>> {
+  ensureCryptoSubtle();
+  let rootNode: any = null;
+  const folderUrl = account.extra_config?.folderUrl;
+
+  if (account.extra_config?.megaType === 'folder') {
+    const url = folderUrl || account.root_folder_id;
+    if (!url || !url.includes('mega.')) {
+      throw new Error('Missing MEGA shared folder link');
+    }
+    let folder = activeFolders.get(account.id);
+    if (!folder) {
+      folder = MegaFile.fromURL(url);
+      await folder.loadAttributes();
+      activeFolders.set(account.id, folder);
+    } else {
+      await folder.loadAttributes();
+    }
+    rootNode = folder;
+  } else {
+    const storage = await getOrRestoreStorage(account);
+    rootNode = storage.root;
+  }
+
+  const targetNode = findMegaFolderNode(rootNode, parentId, folderUrl);
+  const dirs = (targetNode?.children || [])
+    .filter((c: any) => c.directory)
+    .map((c: any) => ({
+      id: c.nodeId || c.downloadId || c.name,
+      name: c.name || 'Unnamed Folder',
+    }))
+    .sort((a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name));
+
+  return dirs;
+}
+
 export async function syncMegaAccount(
   account: DriveAccount,
   onProgress?: (msg: string) => void
 ): Promise<Track[]> {
+  ensureCryptoSubtle();
   onProgress?.(`Scanning ${account.label}...`);
   const tracks: Track[] = [];
 
   if (account.extra_config?.megaType === 'folder') {
-    const url = account.root_folder_id || account.extra_config.folderUrl;
-    if (!url) throw new Error('Missing Mega folder link');
+    const url = account.extra_config?.folderUrl || account.root_folder_id;
+    if (!url || !url.includes('mega.')) throw new Error('Missing Mega folder link');
 
     let folder = activeFolders.get(account.id);
     if (!folder) {
@@ -183,9 +247,10 @@ export async function syncMegaAccount(
       await folder.loadAttributes();
     }
 
-    const folderName = (folder.name || 'MEGA').trim().toUpperCase();
+    const targetRoot: MegaFile = findMegaFolderNode(folder, account.root_folder_id, url);
+    const rootCollectionLabel = (targetRoot.name || folder.name || 'MEGA').trim().toUpperCase();
 
-    // Traverse directory structure
+    // Traverse directory structure from picked root
     const audioItems: Array<{ file: MegaFile; collection: string; subpath: string }> = [];
 
     function walkMegaFolder(node: MegaFile, currentCollection: string, currentSubpath = '') {
@@ -193,7 +258,10 @@ export async function syncMegaAccount(
       for (const child of node.children) {
         const childName = child.name || '';
         if (child.directory) {
-          const nextCol = currentCollection === folderName ? childName.trim().toUpperCase() : currentCollection;
+          const nextCol =
+            currentCollection === rootCollectionLabel
+              ? childName.trim().toUpperCase()
+              : currentCollection;
           const nextSub = currentSubpath ? `${currentSubpath}/${childName}` : childName;
           walkMegaFolder(child, nextCol, nextSub);
         } else if (AUDIO_EXTS.test(childName)) {
@@ -206,7 +274,7 @@ export async function syncMegaAccount(
       }
     }
 
-    walkMegaFolder(folder, folderName, '');
+    walkMegaFolder(targetRoot, rootCollectionLabel, '');
 
     for (let i = 0; i < audioItems.length; i++) {
       const item = audioItems[i];
@@ -253,6 +321,12 @@ export async function syncMegaAccount(
       await saveLocalAccount(account);
     }
 
+    const targetRoot = findMegaFolderNode(storage.root, account.root_folder_id);
+    const defaultCollection =
+      targetRoot !== storage.root && targetRoot.name
+        ? targetRoot.name.trim().toUpperCase()
+        : 'MEGA';
+
     const audioItems: Array<{ file: any; collection: string; subpath: string }> = [];
 
     function walkStorage(node: any, colName: string, subpath = '') {
@@ -265,14 +339,14 @@ export async function syncMegaAccount(
         } else if (AUDIO_EXTS.test(child.name || '')) {
           audioItems.push({
             file: child,
-            collection: colName === 'ROOT' ? 'MEGA' : colName,
+            collection: colName === 'ROOT' ? defaultCollection : colName,
             subpath,
           });
         }
       }
     }
 
-    walkStorage(storage.root, 'ROOT', '');
+    walkStorage(targetRoot, 'ROOT', '');
 
     for (let i = 0; i < audioItems.length; i++) {
       const item = audioItems[i];
@@ -302,8 +376,20 @@ export async function syncMegaAccount(
     }
   }
 
-  // Upsert to Supabase if available
+  // Sync tracks cleanly to Supabase if available (remove tracks outside picked folder)
   if (supabase && account.user_id !== 'local') {
+    const { data: existingRows } = await supabase
+      .from('tracks')
+      .select('id, drive_file_id')
+      .eq('drive_account_id', account.id);
+    const newIds = new Set(tracks.map((t) => t.drive_file_id));
+    const toDelete = (existingRows || [])
+      .filter((r: { drive_file_id: string }) => !newIds.has(r.drive_file_id))
+      .map((r: { id: string }) => r.id);
+    if (toDelete.length > 0) {
+      await supabase.from('tracks').delete().in('id', toDelete);
+    }
+
     for (const t of tracks) {
       await supabase.from('tracks').upsert(
         {
@@ -328,8 +414,8 @@ export async function syncMegaAccount(
     }
   }
 
-  // Always save tracks locally in browser store
-  await saveLocalTracks(tracks);
+  // Always replace tracks for this account in local browser store
+  await replaceLocalTracksForAccount(account.id, tracks);
   onProgress?.(`Finished syncing ${tracks.length} track${tracks.length === 1 ? '' : 's'} from ${account.label}`);
   return tracks;
 }
@@ -361,7 +447,7 @@ export async function getMegaTrackBlob(
   let fileObj: any = null;
 
   if (account.extra_config?.megaType === 'folder') {
-    const folderUrl = account.root_folder_id || account.extra_config.folderUrl;
+    const folderUrl = account.extra_config?.folderUrl || account.root_folder_id;
     let folder = activeFolders.get(account.id);
     if (!folder) {
       folder = MegaFile.fromURL(folderUrl!);
@@ -418,13 +504,14 @@ export async function uploadTrackToMega(
 
   const storage = await getOrRestoreStorage(account);
   const targetCol = collectionName.trim().toUpperCase() || 'MUSIC';
+  const baseFolder = findMegaFolderNode(storage.root, account.root_folder_id) || storage.root;
 
-  let targetFolder = (storage.root.children || []).find(
+  let targetFolder = (baseFolder.children || []).find(
     (c: any) => c.directory && (c.name || '').trim().toUpperCase() === targetCol
   );
 
   if (!targetFolder) {
-    targetFolder = await storage.root.mkdir(targetCol);
+    targetFolder = await baseFolder.mkdir(targetCol);
   }
 
   const arrayBuffer = await file.arrayBuffer();

@@ -50,6 +50,31 @@ export async function saveLocalTracks(tracks: Track[]): Promise<void> {
   });
 }
 
+export async function replaceLocalTracksForAccount(
+  accountId: string,
+  newTracks: Track[]
+): Promise<void> {
+  const db = await openDB();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(TRACKS_STORE, 'readwrite');
+    const store = tx.objectStore(TRACKS_STORE);
+    const getAllReq = store.getAll();
+    getAllReq.onsuccess = () => {
+      const existing = (getAllReq.result as Track[]) || [];
+      for (const t of existing) {
+        if (t.drive_account_id === accountId) {
+          store.delete(t.id);
+        }
+      }
+      for (const track of newTracks) {
+        store.put(track);
+      }
+    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
 export async function clearLocalTracks(): Promise<void> {
   const db = await openDB();
   await new Promise<void>((resolve, reject) => {

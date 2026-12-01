@@ -5,6 +5,7 @@ export interface MegaExtraConfig {
   folderUrl?: string;
   sessionJson?: unknown;
   email?: string;
+  rootFolderName?: string;
 }
 
 export interface DriveAccount {
